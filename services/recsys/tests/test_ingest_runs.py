@@ -13,6 +13,7 @@ from pgvector.asyncpg import register_vector
 from qdrant_client import AsyncQdrantClient
 from redis.asyncio import Redis
 from test_ingest_pipeline import FakeEmbedder, FakeTMDB, details
+from test_vector_index import drop_everything
 
 from recsys.config import get_settings
 from recsys.ingest import run_ingestion
@@ -61,8 +62,7 @@ def run_env(dsn, body):
                 )
             await body(Env(dsn, pool, qdrant, redis, collection))
         finally:
-            if await qdrant.collection_exists(collection):
-                await qdrant.delete_collection(collection)
+            await drop_everything(qdrant, collection)
             await redis.flushdb()
             await redis.aclose()
             await qdrant.close()

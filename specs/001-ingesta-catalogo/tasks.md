@@ -1,6 +1,6 @@
 # Tareas: Spec 001, ingesta del catálogo y vectores de películas
 
-Estado: EN CURSO · 14/24 · deriva de `spec.md` y `plan.md` de esta carpeta.
+Estado: EN CURSO · 17/24 · deriva de `spec.md` y `plan.md` de esta carpeta.
 
 Orden: esquema → selección y huella → exclusión y registro → índice → avisos → programación
 → tests de lo ya implementado → cierre. Dentro de cada tarea, el test va antes que el código
@@ -48,6 +48,8 @@ Comandos: desde `services/recsys/`, `uv run pytest` y `uvx ruff check src tests`
 
 - [x] **T5: Verificación del bloque A**
   Hecho cuando: suite completa y lint en verde.
+  Evidencia (2026-11-22): 86 passed sin el aviso de versiones de Qdrant; ruff sin errores;
+  ninguna colección de prueba queda en Qdrant tras la suite.
   Evidencia (2026-11-22): 81 passed; ruff sin errores. Hallazgo: el cliente de Qdrant
   (1.20.0) avisa que es incompatible con el servidor (1.13.4); se trata en el bloque D.
   Evidencia (2026-11-22): 77 passed; ruff sin errores. Los tests de integración del bloque
@@ -130,22 +132,33 @@ Comandos: desde `services/recsys/`, `uv run pytest` y `uvx ruff check src tests`
 
 ## Bloque D: índice de búsqueda
 
-- [ ] **T15: Alias en `vector_index`**
+- [x] **T15: Alias en `vector_index`**
   Publicar a través del alias `movies` → `movies_<timestamp>`; si existe una colección
   real `movies`, migrarla al esquema con alias.
   RF: RF-26, RF-27.
   Hecho cuando: test de integración (alias de prueba): la ingesta publica a través del
   alias y los filtros de géneros, nota, popularidad, año y disponibilidad están indexados.
+  Evidencia (2026-11-22): 3 tests en `tests/test_vector_index.py` en verde (publica por el
+  alias, `ensure_collection` idempotente, colección real con el nombre del alias migrada).
+  Hallazgos: faltaba el índice de `release_year` (RF-27), agregado; el cliente de Qdrant
+  1.20.0 era incompatible con el servidor 1.13.4: servidor actualizado a v1.20.0 con el
+  volumen vaciado (aprobado por la usuaria) y repoblado con T16.
 
-- [ ] **T16: Comando `recsys.reindex`**
+- [x] **T16: Comando `recsys.reindex`**
   Llena una colección nueva desde Postgres, cambia el alias de forma atómica, borra la
   anterior y registra la corrida como `reindex`; usa el lock de T12.
   RF: RF-28.
   Hecho cuando: test de integración: tras reconstruir, el alias apunta a la colección
   nueva, los puntos coinciden con las películas con vector, la vieja no existe y el
   embebedor falso registra 0 llamadas.
+  Evidencia (2026-11-22): `test_reindex_rebuilds_from_postgres_and_swaps_the_alias` y
+  `test_reindex_waits_its_turn_behind_a_running_ingestion` en verde (la reconstrucción no
+  usa embebedor: lee los vectores de Postgres). Corrida real sobre desarrollo:
+  `reindex success: 20 movies in 0.8s`, alias `movies` → colección nueva, 5 índices de
+  filtro, registro `reindex|success|20|0`. Ahí apareció un bug de `main()` no cubierto por
+  los tests (pool con `max_size` menor que el mínimo por defecto), corregido.
 
-- [ ] **T17: Verificación del bloque D**
+- [x] **T17: Verificación del bloque D**
   Hecho cuando: suite completa y lint en verde.
 
 ## Bloque E: avisos

@@ -137,6 +137,7 @@ La exclusión entre corridas (RF-8) ya cubre que la semanal coincida con una a d
 | Advisory lock de sesión para RF-8 | Fila "corrida en curso" en una tabla: queda bloqueada si el proceso muere. Lock en Redis: Postgres ya es la fuente de verdad y libera el lock solo |
 | Alias de Qdrant para reconstruir | Borrar y volver a crear `movies`: deja el índice vacío durante la reconstrucción |
 | Una migración base idempotente | Recrear la base de desarrollo: obligaría a volver a generar los 20 vectores |
+| Servidor Qdrant v1.20.0 (antes v1.13.4), con el índice reconstruido desde Postgres | Fijar el cliente a 1.13: deja el servidor varias versiones atrás. Actualizar el volumen en el lugar: saltar tantas versiones no es seguro |
 
 ## 7. Estrategia de tests
 

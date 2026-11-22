@@ -380,7 +380,12 @@ async def refresh_tastes(pool: asyncpg.Pool, redis: Redis, movie_ids, dim: int) 
 
 
 async def record_run(
-    pool: asyncpg.Pool, stats: RunStats, cost: float, duration: float, status: str
+    pool: asyncpg.Pool,
+    stats: RunStats,
+    cost: float,
+    duration: float,
+    status: str,
+    task_name: str = "ingest",
 ) -> None:
     """Spec 001 · RF-29: one row per run, whatever its outcome."""
     async with pool.acquire() as conn:
@@ -389,7 +394,7 @@ async def record_run(
             INSERT INTO pipeline_runs (task_name, movies_processed, movies_embedded,
                                        movies_without_vector, movies_failed, total_tokens,
                                        estimated_cost_usd, duration_seconds, status)
-            VALUES ('ingest', $1, $2, $3, $4, $5, $6, $7, $8)
+            VALUES ($9, $1, $2, $3, $4, $5, $6, $7, $8)
             """,
             stats.processed,
             stats.embedded,
@@ -399,6 +404,7 @@ async def record_run(
             cost,
             duration,
             status,
+            task_name,
         )
 
 
