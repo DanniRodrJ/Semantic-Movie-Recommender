@@ -1,6 +1,6 @@
 # Tareas: Spec 001, ingesta del catálogo y vectores de películas
 
-Estado: EN CURSO · 22/24 · deriva de `spec.md` y `plan.md` de esta carpeta.
+Estado: EN CURSO · 23/24 · deriva de `spec.md` y `plan.md` de esta carpeta.
 
 Orden: esquema → selección y huella → exclusión y registro → índice → avisos → programación
 → tests de lo ya implementado → cierre. Dentro de cada tarea, el test va antes que el código
@@ -227,12 +227,45 @@ Comandos: desde `services/recsys/`, `uv run pytest` y `uvx ruff check src tests`
 
 ## Cierre
 
-- [ ] **T23: Verificación real** (pedir permiso antes: gasta cuota de Gemini)
+- [x] **T23: Verificación real** (pedir permiso antes: gasta cuota de Gemini)
   Copiar `TELEGRAM_*` a `services/.env` sin mostrarlos. Corrida de 500 películas; segunda
   corrida inmediata; corrida forzada a fallar.
   RF: RNF-1, RNF-3, RF-30.
   Hecho cuando: la primera corrida queda en `pipeline_runs`; la segunda tiene 0 tokens y
   dura 3 minutos o menos; llega el aviso de Telegram de la corrida fallida.
+  Evidencia (2026-11-22), con permiso de la usuaria:
+  - Corrida 5 (`--size 500`): `quota_reached`, 434 guardadas, 405 vectores nuevos, 6 sin
+    vector, 147,158 tokens ($0.0029), 264 s. Expuso dos bugs contra la spec, corregidos en
+    T23a y T23b. La usuaria confirmó que le llegó el aviso de Telegram de esta corrida.
+  - Corrida 6, con las correcciones: `success`, 500 guardadas, 101 vectores nuevos, 0 sin
+    vector, 36,439 tokens ($0.0007), 95.7 s; 16 reintentos por límite de ritmo, ninguno
+    cortó la corrida.
+  - Corrida 7, inmediata (RNF-3): `success`, 500 guardadas, 0 vectores nuevos, 0 tokens,
+    0 llamadas a Gemini, 15.5 s.
+  - Corrida 8, forzada a fallar con una clave de TMDB inválida solo para ese proceso:
+    `failed`, 0 guardadas, 0 llamadas a Gemini, 0.6 s. La usuaria confirmó que le llegó el
+    aviso de Telegram.
+  - Catálogo final: 526 películas (las 500 del top más 26 que salieron de él y se quedan,
+    RF-5), 526 con vector y 526 puntos en Qdrant. Ninguna clave en los logs.
+
+- [x] **T23a: Completar las N películas cuando las páginas se repiten** (RF-1, ruta directa)
+  La primera corrida real guardó 434 de 500: el orden por popularidad cambia mientras se
+  piden las 25 páginas en paralelo y 66 películas salieron repetidas.
+  Hecho cuando: con páginas que repiten películas se piden más páginas hasta tener N
+  distintas, y se para si el listado se acaba.
+  Evidencia (2026-11-22): `test_duplicates_across_pages_are_topped_up_with_more_pages` y
+  `test_selection_stops_when_the_listing_runs_out`, rojos antes del cambio (solo pedía 2
+  páginas) y verdes después. Tope de 500 páginas y `total_pages` de TMDB respetados.
+
+- [x] **T23b: Un límite por minuto no es la cuota diaria** (RF-20, RF-21, ruta directa)
+  En la primera corrida real, una película que agotó sus 5 reintentos por límite de ritmo
+  se trató como cuota diaria y cortó los vectores del resto (6 sin vector, `quota_reached`).
+  Hecho cuando: agotar los reintentos deja solo esa película sin vector, las demás siguen y
+  la corrida queda `partial`; solo un mensaje de cuota diaria (`per day`) corta la corrida.
+  Evidencia (2026-11-22): `RateLimited` nuevo en `embeddings.py`;
+  `test_a_per_minute_limit_that_outlasts_the_retries_is_not_the_daily_quota` y
+  `test_a_per_minute_limit_fails_one_movie_and_the_others_continue`, rojos antes y verdes
+  después. Suite: 103 passed; ruff sin errores.
 
 - [ ] **T24: Trazabilidad y estado**
   Completar el apéndice RF → prueba de `spec.md`, marcar la spec como COMPLETADA y

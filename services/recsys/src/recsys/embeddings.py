@@ -23,8 +23,12 @@ from google.genai import errors, types
 log = logging.getLogger("recsys.embeddings")
 
 
-class QuotaExhausted(RuntimeError):
-    """The daily quota is spent; retrying today will not help."""
+class RateLimited(RuntimeError):
+    """The per-minute rate limit outlasted the retries; only this call fails (RF-20)."""
+
+
+class QuotaExhausted(RateLimited):
+    """The daily quota is spent; retrying today will not help (RF-21)."""
 
 
 @dataclass(frozen=True)
@@ -88,8 +92,10 @@ class GeminiEmbedder:
             except errors.APIError as exc:
                 if exc.code != 429:
                     raise
-                if "per day" in str(exc).lower() or attempt == self._max_retries:
+                if "per day" in str(exc).lower():
                     raise QuotaExhausted(str(exc)) from exc
+                if attempt == self._max_retries:
+                    raise RateLimited(str(exc)) from exc
                 delay = min(60.0, 2**attempt) + random.uniform(0, 1)
                 log.warning("Gemini rate limit, retrying in %.1fs", delay)
                 await asyncio.sleep(delay)

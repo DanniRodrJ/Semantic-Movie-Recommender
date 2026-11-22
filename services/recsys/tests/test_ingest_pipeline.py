@@ -133,6 +133,36 @@ def test_selection_by_size_dedupes_and_cuts_at_n(migrated_db):
     run_with_db(migrated_db, body)
 
 
+def test_duplicates_across_pages_are_topped_up_with_more_pages(migrated_db):
+    # The popularity order shifts while pages are fetched, so pages repeat movies. With
+    # 10 repeats in the first 2 pages there are 30 distinct; a third page completes 40.
+    page1 = list(range(1101, 1121))
+    page2 = list(range(1111, 1131))  # 1111-1120 repeat page 1
+    page3 = list(range(1131, 1151))
+    tmdb = FakeTMDB([page1, page2, page3])
+
+    async def body(pool):
+        pipeline, _ = await ingest(pool, tmdb, FakeEmbedder(), size=40)
+        assert [p["page"] for p in tmdb.discover_params] == [1, 2, 3]
+        assert len(set(tmdb.detail_calls)) == 40
+        assert pipeline.stats.processed == 40
+
+    run_with_db(migrated_db, body)
+
+
+def test_selection_stops_when_the_listing_runs_out(migrated_db):
+    page1 = list(range(1201, 1221))
+    page2 = list(range(1211, 1231))  # 30 distinct and no more pages
+    tmdb = FakeTMDB([page1, page2])
+
+    async def body(pool):
+        pipeline, _ = await ingest(pool, tmdb, FakeEmbedder(), size=40)
+        assert [p["page"] for p in tmdb.discover_params] == [1, 2, 3]
+        assert pipeline.stats.processed == 30
+
+    run_with_db(migrated_db, body)
+
+
 def test_tmdb_is_asked_for_english_without_adult_content(migrated_db):
     tmdb = FakeTMDB([[2001]])
 
@@ -173,6 +203,33 @@ def test_catalog_movies_without_vector_get_one_even_outside_the_top(migrated_db)
             missing = await conn.fetchval("SELECT count(*) FROM movies WHERE embedding IS NULL")
         assert missing == 0
         assert embedder.calls == 1  # only the pending one; 3001 already had its vector
+
+    run_with_db(migrated_db, body)
+
+
+def test_a_per_minute_limit_fails_one_movie_and_the_others_continue(migrated_db):
+    # Spec 001 · RF-20: a movie whose rate-limit retries run out is stored without a
+    # vector; the rest still get theirs and the run is partial, not quota_reached.
+    from recsys.embeddings import RateLimited
+    from recsys.ingest import final_status
+
+    class LimitedOnFirst(FakeEmbedder):
+        async def embed(self, text, image=None, task_type="RETRIEVAL_DOCUMENT"):
+            self.calls += 1
+            if self.calls == 1:
+                raise RateLimited("Resource exhausted, retry later")
+            return await super().embed(text, image, task_type)
+
+    tmdb = FakeTMDB([[3101, 3102, 3103, 3104]])
+
+    async def body(pool):
+        pipeline, _ = await ingest(pool, tmdb, LimitedOnFirst(), size=4)
+        async with pool.acquire() as conn:
+            missing = await conn.fetchval("SELECT count(*) FROM movies WHERE embedding IS NULL")
+        assert missing == 1
+        assert pipeline.stats.embedded == 3
+        assert pipeline.stats.quota_hit is False
+        assert final_status(pipeline.stats) == "partial"
 
     run_with_db(migrated_db, body)
 

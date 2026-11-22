@@ -6,7 +6,7 @@ import pytest
 from google.genai import errors
 
 from recsys import embeddings
-from recsys.embeddings import GeminiEmbedder, QuotaExhausted
+from recsys.embeddings import GeminiEmbedder, QuotaExhausted, RateLimited
 
 
 def rate_limit(message="Resource exhausted, retry later"):
@@ -74,6 +74,15 @@ def test_daily_quota_stops_immediately():
     with pytest.raises(QuotaExhausted):
         asyncio.run(embedder_with(models).embed("text"))
     assert models.embed_calls == 1
+
+
+def test_a_per_minute_limit_that_outlasts_the_retries_is_not_the_daily_quota():
+    # Spec 001 · RF-20: only this movie fails; RF-21 (stop the run) is for the daily quota.
+    models = FakeModels([rate_limit()] * 6)
+    with pytest.raises(RateLimited) as caught:
+        asyncio.run(embedder_with(models).embed("text"))
+    assert not isinstance(caught.value, QuotaExhausted)
+    assert models.embed_calls == 6  # first try + 5 retries
 
 
 def test_nothing_to_embed_returns_none():

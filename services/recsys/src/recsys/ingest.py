@@ -47,6 +47,7 @@ POSTER_URL = "https://image.tmdb.org/t/p/w500{path}"
 CAST_SIZE = 5
 LANGUAGE = "en-US"  # spec 001 · RF-3
 PAGE_SIZE = 20  # results per TMDB discover page
+MAX_DISCOVER_PAGES = 500  # TMDB does not serve discover pages beyond this
 
 
 @dataclass(frozen=True)
@@ -203,22 +204,39 @@ class IngestionPipeline:
         self._quota = asyncio.Event()
         self.stats = RunStats()
 
-    async def run(self, size: int) -> list[asyncpg.Record]:
-        listings = await asyncio.gather(
-            *(
-                self._tmdb.get_json(
-                    "/discover/movie",
-                    language=LANGUAGE,
-                    sort_by="popularity.desc",
-                    include_adult="false",
-                    page=page,
+    async def _discover(self, size: int) -> list[int]:
+        """The ``size`` most popular distinct movie ids (RF-1, RF-4).
+
+        Pages are fetched concurrently, and the popularity order can shift between them,
+        so pages repeat movies. Duplicates are dropped and more pages are fetched until
+        there are ``size`` distinct ids or the listing runs out.
+        """
+        seen: dict[int, None] = {}
+        next_page, last_page = 1, MAX_DISCOVER_PAGES
+        while len(seen) < size and next_page <= last_page:
+            batch = range(next_page, min(last_page, next_page + pages_for(size - len(seen)) - 1) + 1)
+            listings = await asyncio.gather(
+                *(
+                    self._tmdb.get_json(
+                        "/discover/movie",
+                        language=LANGUAGE,
+                        sort_by="popularity.desc",
+                        include_adult="false",
+                        page=page,
+                    )
+                    for page in batch
                 )
-                for page in range(1, pages_for(size) + 1)
             )
-        )
-        # Duplicates across pages are dropped before cutting at ``size`` (RF-1, RF-4).
-        listed = list(dict.fromkeys(m["id"] for page in listings for m in page.get("results", [])))
-        listed = listed[:size]
+            next_page = batch.stop
+            if not any(listing.get("results") for listing in listings):
+                break
+            for listing in listings:
+                last_page = min(last_page, listing.get("total_pages") or last_page)
+                seen.update(dict.fromkeys(m["id"] for m in listing.get("results", [])))
+        return list(seen)[:size]
+
+    async def run(self, size: int) -> list[asyncpg.Record]:
+        listed = await self._discover(size)
 
         async with self._pool.acquire() as conn:
             # Movies stored without a vector (quota ran out, Gemini failed) get one even
