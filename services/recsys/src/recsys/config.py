@@ -19,6 +19,7 @@ class Settings(BaseSettings):
     cost_per_1k_tokens: float = 0.00002
     qdrant_collection: str = "movies"
     event_partitions: int = 8
+    catalog_size: int = 500  # spec 001 · RF-1 (D-17)
 
 
 def get_settings() -> Settings:

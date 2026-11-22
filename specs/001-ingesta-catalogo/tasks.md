@@ -1,6 +1,6 @@
 # Tareas: Spec 001, ingesta del catálogo y vectores de películas
 
-Estado: EN CURSO · 5/24 · deriva de `spec.md` y `plan.md` de esta carpeta.
+Estado: EN CURSO · 11/24 · deriva de `spec.md` y `plan.md` de esta carpeta.
 
 Orden: esquema → selección y huella → exclusión y registro → índice → avisos → programación
 → tests de lo ya implementado → cierre. Dentro de cada tarea, el test va antes que el código
@@ -48,44 +48,58 @@ Comandos: desde `services/recsys/`, `uv run pytest` y `uvx ruff check src tests`
 
 - [x] **T5: Verificación del bloque A**
   Hecho cuando: suite completa y lint en verde.
+  Evidencia (2026-11-22): 77 passed; ruff sin errores. Los tests de integración del bloque
+  corren en una base temporal migrada con dbmate (`tests/conftest.py`), no en la de desarrollo.
   Evidencia (2026-11-22): 56 passed; ruff sin errores.
 
 ## Bloque B: selección y huella
 
-- [ ] **T6: Módulo `fingerprint`**
-  `sha256(rich_text + "\n" + (poster_path or ""))`.
+- [x] **T6: Módulo `fingerprint`**
+  `sha256(rich_text + "\0" + (poster_path or ""))`.
   RF: RF-17, RF-18.
   Hecho cuando: tests unitarios en verde (misma entrada → misma huella; cambia la sinopsis o
   la ruta del póster → cambia la huella; sin póster → huella estable).
+  Evidencia (2026-11-22): `tests/test_fingerprint.py` rojo sin el módulo; 6 passed después.
+  Separador NUL en vez de salto de línea: la sinopsis puede contener saltos de línea.
 
-- [ ] **T7: Selección por cantidad (`--size`)**
+- [x] **T7: Selección por cantidad (`--size`)**
   Páginas `ceil(N/20)` en paralelo, sin duplicados y cortadas en N; `--size` reemplaza a
   `--pages`; `catalog_size=500` en la configuración.
   RF: RF-1, RF-4.
   Hecho cuando: test con TMDB simulado: N=45 pide 3 páginas y procesa 45 películas, aunque
   haya repetidas entre páginas.
+  Evidencia (2026-11-22): `test_selection_by_size_dedupes_and_cuts_at_n` (3 páginas, 5 ids
+  repetidos, 45 procesadas) y `test_pages_for_a_catalog_size` en verde. `--language` se
+  retiró de la CLI: el idioma queda fijo en inglés (RF-3).
 
-- [ ] **T8: Películas del catálogo sin vector**
+- [x] **T8: Películas del catálogo sin vector**
   Agregar a la corrida las películas guardadas sin vector que no estén en el listado.
   RF: RF-22.
   Hecho cuando: test de integración: una película guardada sin vector y fuera del top
   recibe su vector en la corrida siguiente.
+  Evidencia (2026-11-22): `test_catalog_movies_without_vector_get_one_even_outside_the_top`
+  en verde (cuota agotada en la 1.ª corrida; la 2.ª solo embebe la pendiente).
 
-- [ ] **T9: Decidir qué embeber con la huella**
+- [x] **T9: Decidir qué embeber con la huella**
   Embeber si no hay vector o si la huella cambió; huella nula con vector → guardar la huella
   sin regenerar (transición).
   RF: RF-17, RF-18, RNF-1.
   Hecho cuando: test de integración con un embebedor falso que cuenta llamadas: corrida sin
   cambios → 0 llamadas; sinopsis cambiada → 1 llamada y vector distinto; huella nula →
   0 llamadas y huella guardada.
+  Evidencia (2026-11-22): 5 tests en verde: sin cambios (0 llamadas, 0 tokens), sinopsis
+  cambiada, póster nuevo, huella nula conservando el vector, y regeneración fallida que se
+  reintenta en la corrida siguiente.
 
-- [ ] **T10: Recálculo de gustos al regenerar**
+- [x] **T10: Recálculo de gustos al regenerar**
   Las películas con vector regenerado entran en la lista de recálculo.
   RF: RF-19.
   Hecho cuando: test de integración: un usuario con esa película en favoritos queda con el
   mismo estado que un recálculo desde cero con el vector nuevo.
+  Evidencia (2026-11-22): `test_users_are_recounted_when_a_vector_is_regenerated` en verde;
+  el recálculo quedó en `refresh_tastes`, que también usa `main()`.
 
-- [ ] **T11: Verificación del bloque B**
+- [x] **T11: Verificación del bloque B**
   Hecho cuando: suite completa y lint en verde.
 
 ## Bloque C: exclusión y registro

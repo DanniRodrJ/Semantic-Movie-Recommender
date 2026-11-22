@@ -8,7 +8,8 @@ embedder's limit, and rate limits are handled with backoff instead of fixed slee
 If the daily Gemini quota runs out, the remaining movies are still stored with
 their metadata and no vector, and the next run embeds only those.
 
-    uv run python -m recsys.ingest --pages 5
+    uv run python -m recsys.ingest            # catalog_size from settings (500)
+    uv run python -m recsys.ingest --size 45
 """
 
 from __future__ import annotations
@@ -16,6 +17,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import logging
+import math
 import re
 import time
 import unicodedata
@@ -30,6 +32,7 @@ from redis.asyncio import Redis
 
 from recsys.config import get_settings
 from recsys.embeddings import GeminiEmbedder, QuotaExhausted
+from recsys.fingerprint import embedding_fingerprint
 from recsys.vector_index import ensure_collection, sync_movies
 from recsys.worker import rebuild_users, users_referencing
 
@@ -38,6 +41,8 @@ log = logging.getLogger("recsys.ingest")
 TMDB_API = "https://api.themoviedb.org/3"
 POSTER_URL = "https://image.tmdb.org/t/p/w500{path}"
 CAST_SIZE = 5
+LANGUAGE = "en-US"  # spec 001 · RF-3
+PAGE_SIZE = 20  # results per TMDB discover page
 
 
 @dataclass(frozen=True)
@@ -161,6 +166,30 @@ class RunStats:
     embedded_ids: list[int] = field(default_factory=list)
 
 
+def pages_for(size: int) -> int:
+    """Discover pages needed for the ``size`` most popular movies (spec 001 · RF-1)."""
+    return max(1, math.ceil(size / PAGE_SIZE))
+
+
+def needs_embedding(*, has_vector: bool, stored: str | None, current: str) -> bool:
+    """Spec 001 · RF-17, RF-18: embed when there is no vector or what is embedded changed.
+
+    A vector without a stored fingerprint predates fingerprints: it was built from the
+    same text, so it is kept and only the fingerprint is recorded (plan 3.2).
+    """
+    if not has_vector:
+        return True
+    if stored is None:
+        return False
+    return stored != current
+
+
+@dataclass(frozen=True)
+class KnownMovie:
+    has_vector: bool
+    fingerprint: str | None
+
+
 class IngestionPipeline:
     def __init__(self, pool: asyncpg.Pool, tmdb: TMDBClient, embedder: GeminiEmbedder) -> None:
         self._pool = pool
@@ -169,44 +198,71 @@ class IngestionPipeline:
         self._quota = asyncio.Event()
         self.stats = RunStats()
 
-    async def run(self, pages: int, language: str) -> list[asyncpg.Record]:
+    async def run(self, size: int) -> list[asyncpg.Record]:
         listings = await asyncio.gather(
             *(
                 self._tmdb.get_json(
                     "/discover/movie",
-                    language=language,
+                    language=LANGUAGE,
                     sort_by="popularity.desc",
                     include_adult="false",
                     page=page,
                 )
-                for page in range(1, pages + 1)
+                for page in range(1, pages_for(size) + 1)
             )
         )
-        tmdb_ids = list(dict.fromkeys(m["id"] for page in listings for m in page.get("results", [])))
+        # Duplicates across pages are dropped before cutting at ``size`` (RF-1, RF-4).
+        listed = list(dict.fromkeys(m["id"] for page in listings for m in page.get("results", [])))
+        listed = listed[:size]
+
         async with self._pool.acquire() as conn:
-            embedded = {
+            # Movies stored without a vector (quota ran out, Gemini failed) get one even
+            # if they left the top (RF-22).
+            pending = [
                 r["tmdb_id"]
                 for r in await conn.fetch(
-                    "SELECT tmdb_id FROM movies WHERE embedding IS NOT NULL AND tmdb_id = ANY($1)",
-                    tmdb_ids,
+                    "SELECT tmdb_id FROM movies WHERE embedding IS NULL AND NOT (tmdb_id = ANY($1))",
+                    listed,
+                )
+            ]
+            targets = listed + pending
+            known = {
+                r["tmdb_id"]: KnownMovie(r["has_vector"], r["embedding_fingerprint"])
+                for r in await conn.fetch(
+                    """
+                    SELECT tmdb_id, embedding IS NOT NULL AS has_vector, embedding_fingerprint
+                    FROM movies WHERE tmdb_id = ANY($1)
+                    """,
+                    targets,
                 )
             }
-        log.info("%d movies listed, %d already embedded", len(tmdb_ids), len(embedded))
+        log.info(
+            "%d movies listed, %d pending from earlier runs, %d already stored",
+            len(listed),
+            len(pending),
+            len(known),
+        )
 
         rows = await asyncio.gather(
-            *(self._process(tmdb_id, language, tmdb_id not in embedded) for tmdb_id in tmdb_ids)
+            *(self._process(tmdb_id, known.get(tmdb_id)) for tmdb_id in targets)
         )
         return [r for r in rows if r is not None]
 
-    async def _process(self, tmdb_id: int, language: str, needs_embedding: bool):
+    async def _process(self, tmdb_id: int, known: KnownMovie | None):
         try:
             details = await self._tmdb.get_json(
-                f"/movie/{tmdb_id}", language=language, append_to_response="credits,videos"
+                f"/movie/{tmdb_id}", language=LANGUAGE, append_to_response="credits,videos"
             )
             record = parse_details(details)
+            current = embedding_fingerprint(record.rich_text, record.poster_path)
+            embed = needs_embedding(
+                has_vector=known is not None and known.has_vector,
+                stored=known.fingerprint if known else None,
+                current=current,
+            )
 
             embedding = None
-            if needs_embedding and not self._quota.is_set():
+            if embed and not self._quota.is_set():
                 poster = await self._tmdb.get_poster(record.poster_path) if record.poster_path else None
                 try:
                     embedding = await self._embedder.embed(record.rich_text, poster)
@@ -220,8 +276,12 @@ class IngestionPipeline:
                     log.warning("movie %s stored without a vector: %s", tmdb_id, exc)
                     self.stats.embed_failed += 1
 
+            # The fingerprint is stored only when it describes the stored vector: a new
+            # vector, or one that did not need regenerating. A failed regeneration keeps
+            # the old fingerprint, so the next run retries it.
+            fingerprint = current if (embedding is not None or not embed) else None
             async with self._pool.acquire() as conn, conn.transaction():
-                row = await store_movie(conn, record, embedding)
+                row = await store_movie(conn, record, embedding, fingerprint)
 
             self.stats.processed += 1
             if embedding is not None:
@@ -235,7 +295,9 @@ class IngestionPipeline:
             return None
 
 
-async def store_movie(conn, record: MovieRecord, embedding) -> asyncpg.Record:
+async def store_movie(
+    conn, record: MovieRecord, embedding, fingerprint: str | None = None
+) -> asyncpg.Record:
     slug = record.slug
     taken = await conn.fetchval(
         "SELECT 1 FROM movies WHERE slug = $1 AND tmdb_id <> $2", slug, record.tmdb_id
@@ -247,8 +309,8 @@ async def store_movie(conn, record: MovieRecord, embedding) -> asyncpg.Record:
         """
         INSERT INTO movies (tmdb_id, slug, title, overview, release_date, runtime, director,
                             genres, vote_average, popularity, poster_path, backdrop_path,
-                            video_url, embedding, embedding_tokens)
-        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
+                            video_url, embedding, embedding_tokens, embedding_fingerprint)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
         ON CONFLICT (tmdb_id) DO UPDATE SET
             title = EXCLUDED.title, overview = EXCLUDED.overview,
             release_date = EXCLUDED.release_date, runtime = EXCLUDED.runtime,
@@ -259,6 +321,8 @@ async def store_movie(conn, record: MovieRecord, embedding) -> asyncpg.Record:
             embedding = COALESCE(EXCLUDED.embedding, movies.embedding),
             embedding_tokens = CASE WHEN EXCLUDED.embedding IS NULL
                                     THEN movies.embedding_tokens ELSE EXCLUDED.embedding_tokens END,
+            embedding_fingerprint = COALESCE(EXCLUDED.embedding_fingerprint,
+                                             movies.embedding_fingerprint),
             updated_at = now()
         RETURNING id, slug, title, genres, vote_average, popularity, release_date,
                   is_available, embedding
@@ -278,6 +342,7 @@ async def store_movie(conn, record: MovieRecord, embedding) -> asyncpg.Record:
         record.video_url,
         embedding.vector.astype("float32") if embedding is not None else None,
         embedding.tokens if embedding is not None else 0,
+        fingerprint,
     )
 
     for member in record.cast:
@@ -300,6 +365,16 @@ async def store_movie(conn, record: MovieRecord, embedding) -> asyncpg.Record:
     return row
 
 
+async def refresh_tastes(pool: asyncpg.Pool, redis: Redis, movie_ids, dim: int) -> int:
+    """Spec 001 · RF-19: recount every user who rated a movie whose vector is new."""
+    movie_ids = list(movie_ids)
+    if not movie_ids:
+        return 0
+    async with pool.acquire() as conn:
+        users = await users_referencing(conn, movie_ids)
+    return await rebuild_users(pool, redis, users, dim)
+
+
 async def record_run(pool: asyncpg.Pool, stats: RunStats, cost: float, duration: float, status: str):
     async with pool.acquire() as conn:
         await conn.execute(
@@ -318,8 +393,9 @@ async def record_run(pool: asyncpg.Pool, stats: RunStats, cost: float, duration:
 
 async def main() -> None:
     parser = argparse.ArgumentParser(description="Load movies from TMDB and embed them")
-    parser.add_argument("--pages", type=int, default=3)
-    parser.add_argument("--language", default="en-US")
+    parser.add_argument(
+        "--size", type=int, default=None, help="most popular movies to cover (default: settings)"
+    )
     args = parser.parse_args()
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
@@ -339,16 +415,13 @@ async def main() -> None:
         async with httpx.AsyncClient(timeout=20) as http:
             pipeline = IngestionPipeline(pool, TMDBClient(http, settings.tmdb_api_key), embedder)
             stats = pipeline.stats
-            rows = await pipeline.run(args.pages, args.language)
+            rows = await pipeline.run(args.size or settings.catalog_size)
 
         await ensure_collection(qdrant, settings.qdrant_collection, settings.embedding_dim)
         indexed = await sync_movies(qdrant, settings.qdrant_collection, rows)
 
-        # Users who rated a movie before it had a vector did not count it; recount them.
-        if stats.embedded_ids:
-            async with pool.acquire() as conn:
-                users = await users_referencing(conn, stats.embedded_ids)
-            rebuilt = await rebuild_users(pool, redis, users, settings.embedding_dim)
+        # Users who rated a movie before its vector existed or changed are recounted (RF-19).
+        rebuilt = await refresh_tastes(pool, redis, stats.embedded_ids, settings.embedding_dim)
 
         if stats.quota_hit:
             status = "quota_reached"

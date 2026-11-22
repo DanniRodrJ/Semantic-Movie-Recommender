@@ -48,7 +48,8 @@ La mayor parte de la spec ya está implementada (ver "Estado de implementación"
 
 ### 3.2 Huella del vector (RF-17, RF-18)
 
-`embedding_fingerprint = sha256(rich_text + "\n" + (poster_path or ""))`.
+`embedding_fingerprint = sha256(rich_text + "\0" + (poster_path or ""))`. El separador
+es NUL porque la sinopsis puede contener saltos de línea.
 
 - Se usa la **ruta** del póster y no el contenido de la imagen. En TMDB una imagen nueva
   siempre tiene una ruta nueva, así que la ruta detecta el cambio sin descargar 500 pósters
