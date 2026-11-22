@@ -1,0 +1,169 @@
+# Tareas: Spec 001, ingesta del catálogo y vectores de películas
+
+Estado: PENDIENTE · 0/24 · deriva de `spec.md` y `plan.md` de esta carpeta.
+
+Orden: esquema → selección y huella → exclusión y registro → índice → avisos → programación
+→ tests de lo ya implementado → cierre. Dentro de cada tarea, el test va antes que el código
+(skill `tdd-enforcer`). Ningún bloque se da por hecho sin su verificación en verde.
+
+Comandos: desde `services/recsys/`, `uv run pytest` y `uvx ruff check src tests`; desde
+`services/`, `docker compose …`.
+
+---
+
+## Bloque A: migraciones (D-07)
+
+- [ ] **T1: Servicio `migrate` y migración base**
+  Servicio `migrate` en `docker-compose.yml` con la imagen de dbmate, apuntando a
+  `postgres/migrations/`. Migración `20261122000001_baseline.sql` = `init/001_schema.sql`
+  más `last_event_id`, con su sección `-- migrate:down`.
+  RF: — (plan 3.1).
+  Hecho cuando: `docker compose run --rm migrate up` aplica la base sobre la base de
+  desarrollo sin error y `SELECT count(*) FROM movies` sigue devolviendo 20.
+
+- [ ] **T2: Migración de huella y conteos**
+  `20261122000002_ingest_fingerprint_and_run_counts.sql`: `movies.embedding_fingerprint`
+  y los tres conteos de `pipeline_runs`, con su `down`.
+  RF: RF-17, RF-29.
+  Hecho cuando: `migrate up`, `migrate rollback` y `migrate up` terminan sin error y las
+  columnas existen al final.
+
+- [ ] **T3: Retirar `init/` del servicio `postgres`**
+  Quitar el volumen `./postgres/init` y borrar la carpeta.
+  Hecho cuando: `grep -rn "postgres/init" services/` no devuelve nada.
+
+- [ ] **T4: Test de esquema reproducible**
+  Test de integración: crea una base temporal, aplica las migraciones con dbmate y compara
+  `pg_dump --schema-only` con la base de desarrollo; borra la base temporal al final.
+  Hecho cuando: el test pasa y falla si se agrega a mano una columna a la base de desarrollo.
+
+- [ ] **T5: Verificación del bloque A**
+  Hecho cuando: suite completa y lint en verde.
+
+## Bloque B: selección y huella
+
+- [ ] **T6: Módulo `fingerprint`**
+  `sha256(rich_text + "\n" + (poster_path or ""))`.
+  RF: RF-17, RF-18.
+  Hecho cuando: tests unitarios en verde (misma entrada → misma huella; cambia la sinopsis o
+  la ruta del póster → cambia la huella; sin póster → huella estable).
+
+- [ ] **T7: Selección por cantidad (`--size`)**
+  Páginas `ceil(N/20)` en paralelo, sin duplicados y cortadas en N; `--size` reemplaza a
+  `--pages`; `catalog_size=500` en la configuración.
+  RF: RF-1, RF-4.
+  Hecho cuando: test con TMDB simulado: N=45 pide 3 páginas y procesa 45 películas, aunque
+  haya repetidas entre páginas.
+
+- [ ] **T8: Películas del catálogo sin vector**
+  Agregar a la corrida las películas guardadas sin vector que no estén en el listado.
+  RF: RF-22.
+  Hecho cuando: test de integración: una película guardada sin vector y fuera del top
+  recibe su vector en la corrida siguiente.
+
+- [ ] **T9: Decidir qué embeber con la huella**
+  Embeber si no hay vector o si la huella cambió; huella nula con vector → guardar la huella
+  sin regenerar (transición).
+  RF: RF-17, RF-18, RNF-1.
+  Hecho cuando: test de integración con un embebedor falso que cuenta llamadas: corrida sin
+  cambios → 0 llamadas; sinopsis cambiada → 1 llamada y vector distinto; huella nula →
+  0 llamadas y huella guardada.
+
+- [ ] **T10: Recálculo de gustos al regenerar**
+  Las películas con vector regenerado entran en la lista de recálculo.
+  RF: RF-19.
+  Hecho cuando: test de integración: un usuario con esa película en favoritos queda con el
+  mismo estado que un recálculo desde cero con el vector nuevo.
+
+- [ ] **T11: Verificación del bloque B**
+  Hecho cuando: suite completa y lint en verde.
+
+## Bloque C: exclusión y registro
+
+- [ ] **T12: Módulo `run_lock`**
+  Advisory lock de sesión con clave fija en una conexión dedicada.
+  RF: RF-8.
+  Hecho cuando: test de integración: dos corridas simultáneas; la segunda termina sin
+  procesar nada y registra `skipped_concurrent_run`; al cerrar la conexión de la primera,
+  el lock queda libre.
+
+- [ ] **T13: Conteos del registro**
+  Escribir `movies_embedded`, `movies_without_vector` y `movies_failed`.
+  RF: RF-29.
+  Hecho cuando: test de integración: una corrida con una película sin vector y otra fallida
+  deja los conteos correctos; una corrida que lanza una excepción queda registrada como
+  `failed`.
+
+- [ ] **T14: Verificación del bloque C**
+  Hecho cuando: suite completa y lint en verde.
+
+## Bloque D: índice de búsqueda
+
+- [ ] **T15: Alias en `vector_index`**
+  Publicar a través del alias `movies` → `movies_<timestamp>`; si existe una colección
+  real `movies`, migrarla al esquema con alias.
+  RF: RF-26, RF-27.
+  Hecho cuando: test de integración (alias de prueba): la ingesta publica a través del
+  alias y los filtros de géneros, nota, popularidad, año y disponibilidad están indexados.
+
+- [ ] **T16: Comando `recsys.reindex`**
+  Llena una colección nueva desde Postgres, cambia el alias de forma atómica, borra la
+  anterior y registra la corrida como `reindex`; usa el lock de T12.
+  RF: RF-28.
+  Hecho cuando: test de integración: tras reconstruir, el alias apunta a la colección
+  nueva, los puntos coinciden con las películas con vector, la vieja no existe y el
+  embebedor falso registra 0 llamadas.
+
+- [ ] **T17: Verificación del bloque D**
+  Hecho cuando: suite completa y lint en verde.
+
+## Bloque E: avisos
+
+- [ ] **T18: Módulo `alerts`**
+  Envío a Telegram con el mensaje de plan 3.5; ante un error, registra solo el tipo y el
+  código de estado; sin token, solo una advertencia.
+  RF: RF-30, RF-31, RNF-4.
+  Hecho cuando: tests con respx: envía el texto esperado; con Telegram respondiendo 500 o
+  sin conexión, ningún log capturado contiene el token.
+
+- [ ] **T19: Conectar los avisos a la ingesta**
+  Avisar si el estado final es `failed` o `quota_reached`, después de registrar la corrida.
+  RF: RF-30, RF-31.
+  Hecho cuando: test de integración: `success` no envía nada; `quota_reached` envía uno;
+  un aviso fallido deja la corrida con su estado original.
+
+- [ ] **T20: Verificación del bloque E**
+  Hecho cuando: suite completa y lint en verde.
+
+## Bloque F: corrida semanal (D-20)
+
+- [ ] **T21: Imagen `recsys` y servicio programador**
+  `services/recsys/Dockerfile` (uv, sin dependencias de desarrollo) con supercronic;
+  `crontab` versionado con `${INGEST_SCHEDULE:-0 3 * * 0}`; servicio `scheduler` en el
+  compose que espera a `migrate`.
+  RF: RF-6.
+  Hecho cuando: `docker compose up -d scheduler` arranca, los logs de supercronic muestran el
+  horario cargado y una prueba con un horario de cada minuto y `--size 20` lanza una corrida
+  registrada en `pipeline_runs` (sin vectores nuevos: no gasta cuota).
+
+## Bloque G: tests de lo ya implementado
+
+- [ ] **T22: Tests de RF-2, RF-3, RF-5 y RF-26**
+  RF-2 y RF-3: los parámetros enviados a TMDB (`include_adult=false`, `language=en-US`).
+  RF-5: una película guardada que sale del listado sigue en el catálogo y en el índice.
+  RF-26: una película con datos cambiados se vuelve a publicar.
+  Hecho cuando: los cuatro tests en verde.
+
+## Cierre
+
+- [ ] **T23: Verificación real** (pedir permiso antes: gasta cuota de Gemini)
+  Copiar `TELEGRAM_*` a `services/.env` sin mostrarlos. Corrida de 500 películas; segunda
+  corrida inmediata; corrida forzada a fallar.
+  RF: RNF-1, RNF-3, RF-30.
+  Hecho cuando: la primera corrida queda en `pipeline_runs`; la segunda tiene 0 tokens y
+  dura 3 minutos o menos; llega el aviso de Telegram de la corrida fallida.
+
+- [ ] **T24: Trazabilidad y estado**
+  Completar el apéndice RF → prueba de `spec.md`, marcar la spec como COMPLETADA y
+  actualizar `specs/README.md`.
+  Hecho cuando: cada RF y RNF tiene al menos una prueba o verificación listada.
