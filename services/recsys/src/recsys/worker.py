@@ -42,6 +42,7 @@ from recsys.events import (
     id_key,
     parse_event,
 )
+from recsys.logs import configure_logging
 from recsys.rocchio import EventType, Membership, TasteState, recompute
 from recsys.taste_store import load_state, publish_centroid, save_state
 
@@ -307,7 +308,7 @@ async def main() -> None:
     parser.add_argument("--rebuild", action="store_true", help="recompute every user and exit")
     args = parser.parse_args()
 
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
+    configure_logging()
     settings = get_settings()
     pool = await asyncpg.create_pool(settings.database_url, init=register_vector, max_size=20)
     redis = Redis.from_url(settings.redis_url)

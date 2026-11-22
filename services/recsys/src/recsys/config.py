@@ -20,6 +20,8 @@ class Settings(BaseSettings):
     qdrant_collection: str = "movies"
     event_partitions: int = 8
     catalog_size: int = 500  # spec 001 · RF-1 (D-17)
+    telegram_bot_token: str = ""  # spec 001 · RF-30; empty disables alerts
+    telegram_chat_id: str = ""
 
 
 def get_settings() -> Settings:

@@ -22,6 +22,7 @@ from qdrant_client import AsyncQdrantClient
 
 from recsys.config import get_settings
 from recsys.ingest import RunReport, RunStats, record_run
+from recsys.logs import configure_logging
 from recsys.run_lock import exclusive_run
 from recsys.vector_index import create_physical_collection, point_alias, sync_movies
 
@@ -79,7 +80,7 @@ async def reindex(
 
 
 async def main() -> None:
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
+    configure_logging()
     settings = get_settings()
     pool = await asyncpg.create_pool(settings.database_url, init=register_vector, min_size=1, max_size=4)
     qdrant = AsyncQdrantClient(url=settings.qdrant_url)

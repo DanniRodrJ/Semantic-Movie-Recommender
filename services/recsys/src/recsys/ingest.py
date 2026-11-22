@@ -21,6 +21,7 @@ import math
 import re
 import time
 import unicodedata
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import date
 
@@ -30,9 +31,11 @@ from pgvector.asyncpg import register_vector
 from qdrant_client import AsyncQdrantClient
 from redis.asyncio import Redis
 
+from recsys.alerts import ALERT_STATUSES, format_alert, send_alert
 from recsys.config import get_settings
 from recsys.embeddings import GeminiEmbedder, QuotaExhausted
 from recsys.fingerprint import embedding_fingerprint
+from recsys.logs import configure_logging
 from recsys.run_lock import exclusive_run
 from recsys.vector_index import ensure_collection, sync_movies
 from recsys.worker import rebuild_users, users_referencing
@@ -386,15 +389,16 @@ async def record_run(
     duration: float,
     status: str,
     task_name: str = "ingest",
-) -> None:
-    """Spec 001 · RF-29: one row per run, whatever its outcome."""
+) -> int:
+    """Spec 001 · RF-29: one row per run, whatever its outcome. Returns its id."""
     async with pool.acquire() as conn:
-        await conn.execute(
+        return await conn.fetchval(
             """
             INSERT INTO pipeline_runs (task_name, movies_processed, movies_embedded,
                                        movies_without_vector, movies_failed, total_tokens,
                                        estimated_cost_usd, duration_seconds, status)
             VALUES ($9, $1, $2, $3, $4, $5, $6, $7, $8)
+            RETURNING id
             """,
             stats.processed,
             stats.embedded,
@@ -416,6 +420,7 @@ class RunReport:
     rebuilt: int = 0
     cost: float = 0.0
     duration: float = 0.0
+    run_id: int | None = None
 
 
 def final_status(stats: RunStats) -> str:
@@ -438,11 +443,13 @@ async def run_ingestion(
     dim: int,
     collection: str,
     cost_per_1k_tokens: float,
+    alert: Callable[[str], Awaitable[bool]] | None = None,
 ) -> RunReport:
     """One complete ingestion: lock, load, index, recount tastes and record the run.
 
     The run row is written even if the run raises, so spent tokens are never lost from
-    the log; the exception still propagates.
+    the log; the exception still propagates. Runs that fail or run out of quota send
+    ``alert`` a summary (RF-30); an alert that fails changes nothing (RF-31).
     """
     started = time.perf_counter()
     async with exclusive_run(dsn) as acquired:
@@ -466,7 +473,14 @@ async def run_ingestion(
         finally:
             report.duration = time.perf_counter() - started
             report.cost = report.stats.tokens / 1000 * cost_per_1k_tokens
-            await record_run(pool, report.stats, report.cost, report.duration, report.status)
+            report.run_id = await record_run(
+                pool, report.stats, report.cost, report.duration, report.status
+            )
+            if alert is not None and report.status in ALERT_STATUSES:
+                try:
+                    await alert(format_alert(report))
+                except Exception as exc:  # noqa: BLE001 - an alert never changes the run
+                    log.error("alert could not be sent: %s", type(exc).__name__)
             log.info(
                 "%s: %d stored, %d embedded, %d without vector, %d failed, %d indexed, "
                 "%d users rebuilt, %d tokens ($%.4f), %.1fs",
@@ -491,13 +505,19 @@ async def main() -> None:
     )
     args = parser.parse_args()
 
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
+    configure_logging()
     settings = get_settings()
     pool = await asyncpg.create_pool(settings.database_url, init=register_vector, max_size=10)
     qdrant = AsyncQdrantClient(url=settings.qdrant_url)
     redis = Redis.from_url(settings.redis_url)
     try:
         async with httpx.AsyncClient(timeout=20) as http:
+
+            async def alert(text: str) -> bool:
+                return await send_alert(
+                    http, settings.telegram_bot_token, settings.telegram_chat_id, text
+                )
+
             await run_ingestion(
                 pool=pool,
                 dsn=settings.database_url,
@@ -511,6 +531,7 @@ async def main() -> None:
                 dim=settings.embedding_dim,
                 collection=settings.qdrant_collection,
                 cost_per_1k_tokens=settings.cost_per_1k_tokens,
+                alert=alert,
             )
     finally:
         await pool.close()

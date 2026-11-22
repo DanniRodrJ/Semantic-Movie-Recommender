@@ -1,6 +1,6 @@
 # Tareas: Spec 001, ingesta del catálogo y vectores de películas
 
-Estado: EN CURSO · 17/24 · deriva de `spec.md` y `plan.md` de esta carpeta.
+Estado: EN CURSO · 20/24 · deriva de `spec.md` y `plan.md` de esta carpeta.
 
 Orden: esquema → selección y huella → exclusión y registro → índice → avisos → programación
 → tests de lo ya implementado → cierre. Dentro de cada tarea, el test va antes que el código
@@ -48,6 +48,8 @@ Comandos: desde `services/recsys/`, `uv run pytest` y `uvx ruff check src tests`
 
 - [x] **T5: Verificación del bloque A**
   Hecho cuando: suite completa y lint en verde.
+  Evidencia (2026-11-22): 97 passed; ruff sin errores. El test de T12 ahora libera la
+  corrida bloqueada aunque falle una aserción (antes podía colgar la suite).
   Evidencia (2026-11-22): 86 passed sin el aviso de versiones de Qdrant; ruff sin errores;
   ninguna colección de prueba queda en Qdrant tras la suite.
   Evidencia (2026-11-22): 81 passed; ruff sin errores. Hallazgo: el cliente de Qdrant
@@ -163,20 +165,28 @@ Comandos: desde `services/recsys/`, `uv run pytest` y `uvx ruff check src tests`
 
 ## Bloque E: avisos
 
-- [ ] **T18: Módulo `alerts`**
+- [x] **T18: Módulo `alerts`**
   Envío a Telegram con el mensaje de plan 3.5; ante un error, registra solo el tipo y el
   código de estado; sin token, solo una advertencia.
   RF: RF-30, RF-31, RNF-4.
   Hecho cuando: tests con respx: envía el texto esperado; con Telegram respondiendo 500 o
   sin conexión, ningún log capturado contiene el token.
+  Evidencia (2026-11-22): 7 tests en `tests/test_alerts.py` en verde. Hallazgo (RNF-4):
+  httpx registraba cada petición con la URL completa y las trazas de error la repetían,
+  así que la clave de TMDB llegaba a los logs (comprobado: 2 apariciones sin redacción).
+  Nuevo `recsys/logs.py`: un formateador que redacta claves y tokens del texto final de
+  cada registro, usado por ingest, reindex y worker.
 
-- [ ] **T19: Conectar los avisos a la ingesta**
+- [x] **T19: Conectar los avisos a la ingesta**
   Avisar si el estado final es `failed` o `quota_reached`, después de registrar la corrida.
   RF: RF-30, RF-31.
   Hecho cuando: test de integración: `success` no envía nada; `quota_reached` envía uno;
   un aviso fallido deja la corrida con su estado original.
+  Evidencia (2026-11-22): 4 tests en `tests/test_ingest_runs.py` en verde (éxito sin aviso,
+  cuota agotada con un aviso que cita el id de la corrida, corrida caída que avisa, aviso
+  fallido sin efecto). `TELEGRAM_BOT_TOKEN` y `TELEGRAM_CHAT_ID` en `.env.example`.
 
-- [ ] **T20: Verificación del bloque E**
+- [x] **T20: Verificación del bloque E**
   Hecho cuando: suite completa y lint en verde.
 
 ## Bloque F: corrida semanal (D-20)

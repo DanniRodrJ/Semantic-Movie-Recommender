@@ -30,7 +30,7 @@ class Env:
         self.redis = redis
         self.collection = collection
 
-    async def ingest(self, tmdb, embedder=None, size=None):
+    async def ingest(self, tmdb, embedder=None, size=None, alert=None):
         return await run_ingestion(
             pool=self.pool,
             dsn=self.dsn,
@@ -42,6 +42,7 @@ class Env:
             dim=SETTINGS.embedding_dim,
             collection=self.collection,
             cost_per_1k_tokens=SETTINGS.cost_per_1k_tokens,
+            alert=alert,
         )
 
     async def runs(self):
@@ -92,15 +93,15 @@ def test_a_second_run_while_one_is_in_progress_does_nothing(migrated_db):
     async def body(env):
         slow = GatedTMDB([[8001, 8002]])
         first = asyncio.create_task(env.ingest(slow))
-        await slow.started.wait()
-
-        other = FakeTMDB([[8101]])
-        second = await env.ingest(other)
-        assert second.status == "skipped_concurrent_run"
-        assert other.detail_calls == []
-
-        slow.release.set()
-        assert (await first).status == "success"
+        try:
+            await asyncio.wait_for(slow.started.wait(), timeout=10)
+            other = FakeTMDB([[8101]])
+            second = await env.ingest(other)
+            assert second.status == "skipped_concurrent_run"
+            assert other.detail_calls == []
+        finally:
+            slow.release.set()  # never leave the first run blocked, even if an assert fails
+        assert (await asyncio.wait_for(first, timeout=30)).status == "success"
 
         runs = await env.runs()
         assert [r["status"] for r in runs] == ["skipped_concurrent_run", "success"]
@@ -165,5 +166,79 @@ def test_a_clean_run_indexes_its_movies(migrated_db):
         assert report.indexed == 2
         count = await env.qdrant.count(env.collection)
         assert count.count == 2
+
+    run_env(migrated_db, body)
+
+
+# ---------------------------------------------------------------- T19 · RF-30, RF-31
+
+class Alerts:
+    def __init__(self, works=True):
+        self.works = works
+        self.sent: list[str] = []
+
+    async def __call__(self, text: str) -> bool:
+        if not self.works:
+            raise RuntimeError("telegram unreachable")
+        self.sent.append(text)
+        return True
+
+
+def test_a_successful_run_sends_no_alert(migrated_db):
+    async def body(env):
+        alerts = Alerts()
+        report = await env.ingest(FakeTMDB([[12001]]), alert=alerts)
+        assert report.status == "success"
+        assert alerts.sent == []
+
+    run_env(migrated_db, body)
+
+
+def test_a_run_out_of_quota_sends_one_alert_with_its_summary(migrated_db):
+    from recsys.embeddings import QuotaExhausted
+
+    class NoQuota(FakeEmbedder):
+        async def embed(self, text, image=None, task_type="RETRIEVAL_DOCUMENT"):
+            raise QuotaExhausted("per day")
+
+    async def body(env):
+        alerts = Alerts()
+        report = await env.ingest(FakeTMDB([[12101, 12102]]), NoQuota(), alert=alerts)
+        assert report.status == "quota_reached"
+        (text,) = alerts.sent
+        (run,) = await env.runs()
+        assert text.startswith(f"Ingest run {run['id']}: quota_reached")
+        assert "without vector 2" in text
+
+    run_env(migrated_db, body)
+
+
+def test_a_crashed_run_still_alerts(migrated_db):
+    class DiscoverDown(FakeTMDB):
+        async def get_json(self, path, **params):
+            raise ConnectionError("TMDB unreachable")
+
+    async def body(env):
+        alerts = Alerts()
+        with pytest.raises(ConnectionError):
+            await env.ingest(DiscoverDown([[1]]), alert=alerts)
+        (text,) = alerts.sent
+        assert ": failed" in text
+
+    run_env(migrated_db, body)
+
+
+def test_an_alert_that_fails_does_not_change_the_run(migrated_db):
+    from recsys.embeddings import QuotaExhausted
+
+    class NoQuota(FakeEmbedder):
+        async def embed(self, text, image=None, task_type="RETRIEVAL_DOCUMENT"):
+            raise QuotaExhausted("per day")
+
+    async def body(env):
+        report = await env.ingest(FakeTMDB([[12201]]), NoQuota(), alert=Alerts(works=False))
+        assert report.status == "quota_reached"
+        (run,) = await env.runs()
+        assert run["status"] == "quota_reached"
 
     run_env(migrated_db, body)
