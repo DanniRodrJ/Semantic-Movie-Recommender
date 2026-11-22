@@ -1,6 +1,6 @@
 # Tareas: Spec 001, ingesta del catálogo y vectores de películas
 
-Estado: EN CURSO · 1/24 · deriva de `spec.md` y `plan.md` de esta carpeta.
+Estado: EN CURSO · 2/24 · deriva de `spec.md` y `plan.md` de esta carpeta.
 
 Orden: esquema → selección y huella → exclusión y registro → índice → avisos → programación
 → tests de lo ya implementado → cierre. Dentro de cada tarea, el test va antes que el código
@@ -23,12 +23,14 @@ Comandos: desde `services/recsys/`, `uv run pytest` y `uvx ruff check src tests`
   Evidencia (2026-11-22): `Applied: 20261122000001_baseline.sql`; `migrate status` →
   Applied 1, Pending 0; `movies` → 20 filas, 20 con vector; `last_event_id` presente.
 
-- [ ] **T2: Migración de huella y conteos**
+- [x] **T2: Migración de huella y conteos**
   `20261122000002_ingest_fingerprint_and_run_counts.sql`: `movies.embedding_fingerprint`
   y los tres conteos de `pipeline_runs`, con su `down`.
   RF: RF-17, RF-29.
   Hecho cuando: `migrate up`, `migrate rollback` y `migrate up` terminan sin error y las
   columnas existen al final.
+  Evidencia (2026-11-22): up → 4 columnas nuevas presentes; rollback → solo queda
+  `movies_processed`; up → las 4 de nuevo; `movies` sigue con 20 filas y 20 vectores.
 
 - [ ] **T3: Retirar `init/` del servicio `postgres`**
   Quitar el volumen `./postgres/init` y borrar la carpeta.
