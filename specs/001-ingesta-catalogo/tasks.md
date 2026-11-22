@@ -1,6 +1,6 @@
 # Tareas: Spec 001, ingesta del catálogo y vectores de películas
 
-Estado: EN CURSO · 20/24 · deriva de `spec.md` y `plan.md` de esta carpeta.
+Estado: EN CURSO · 21/24 · deriva de `spec.md` y `plan.md` de esta carpeta.
 
 Orden: esquema → selección y huella → exclusión y registro → índice → avisos → programación
 → tests de lo ya implementado → cierre. Dentro de cada tarea, el test va antes que el código
@@ -191,7 +191,7 @@ Comandos: desde `services/recsys/`, `uv run pytest` y `uvx ruff check src tests`
 
 ## Bloque F: corrida semanal (D-20)
 
-- [ ] **T21: Imagen `recsys` y servicio programador**
+- [x] **T21: Imagen `recsys` y servicio programador**
   `services/recsys/Dockerfile` (uv, sin dependencias de desarrollo) con supercronic;
   `crontab` versionado con `${INGEST_SCHEDULE:-0 3 * * 0}`; servicio `scheduler` en el
   compose que espera a `migrate`.
@@ -199,6 +199,16 @@ Comandos: desde `services/recsys/`, `uv run pytest` y `uvx ruff check src tests`
   Hecho cuando: `docker compose up -d scheduler` arranca, los logs de supercronic muestran el
   horario cargado y una prueba con un horario de cada minuto y `--size 20` lanza una corrida
   registrada en `pipeline_runs` (sin vectores nuevos: no gasta cuota).
+  Evidencia (2026-11-22): imagen con Python 3.13, uv 0.9.5 y supercronic v0.2.51 (sha256
+  verificado al construir), usuario sin privilegios. `migrate` corre antes en cada `up`
+  (se le quitó el perfil `tools`). El horario se arma al arrancar desde `INGEST_SCHEDULE`
+  (y `INGEST_ARGS` opcional), porque supercronic no expande variables. Con permiso de la
+  usuaria, corrida de humo `* * * * *` y `--size 20`: `job succeeded` en el primer minuto;
+  `pipeline_runs` id 4 → success, 20 guardadas, 3 vectores nuevos, 1034 tokens, 2.5 s.
+  Corrección al "Hecho cuando": sí gastó cuota, porque el top 20 de TMDB cambió desde el
+  15-11 (3 películas nuevas). Catálogo: 23 películas, 23 con vector, 23 puntos en Qdrant;
+  20 con huella (las 3 que salieron del top la reciben cuando vuelvan a procesarse).
+  Horario semanal restaurado (`0 3 * * 0 (UTC)`).
 
 ## Bloque G: tests de lo ya implementado
 

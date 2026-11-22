@@ -29,6 +29,9 @@ retiran `streaming_service/` y el compose de la raíz.
 Desde `services/`:
 - Levantar infraestructura: `docker compose up -d`
 - Aplicar migraciones: `docker compose run --rm migrate` (revertir la última: `… migrate rollback`)
+- Corrida semanal: `docker compose up -d scheduler` (horario en `INGEST_SCHEDULE`, cron UTC;
+  por defecto domingo 03:00; `INGEST_ARGS` opcional, por ejemplo `--size 20`)
+- Reconstruir el índice de búsqueda: `uv run python -m recsys.reindex` (desde `services/recsys/`)
 - Estado: `docker compose ps`
 
 Desde `services/recsys/`:

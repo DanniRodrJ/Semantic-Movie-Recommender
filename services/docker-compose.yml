@@ -17,11 +17,11 @@ services:
       timeout: 3s
       retries: 20
 
-  # Schema migrations (D-07). One-shot: `docker compose run --rm migrate` applies the
-  # pending ones; `docker compose run --rm migrate rollback` reverts the last one.
+  # Schema migrations (D-07). One-shot: runs on every `docker compose up` before the
+  # services that use the database. By hand: `docker compose run --rm migrate` applies
+  # the pending ones; `docker compose run --rm migrate rollback` reverts the last one.
   migrate:
     image: ghcr.io/amacneil/dbmate:2.28.0
-    profiles: ["tools"]
     environment:
       DATABASE_URL: postgres://${POSTGRES_USER:-recsys}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in services/.env}@postgres:5432/${POSTGRES_DB:-recsys}?sslmode=disable
       DBMATE_MIGRATIONS_DIR: /db/migrations
@@ -33,6 +33,29 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+
+  # Weekly ingestion (spec 001 · RF-6, D-20): supercronic inside the recsys image.
+  # INGEST_SCHEDULE is cron syntax in UTC; default Sunday 03:00.
+  scheduler:
+    build: ./recsys
+    image: movie-recommender/recsys:local
+    command: ["/app/docker/scheduler.sh"]
+    env_file: .env
+    environment:
+      # Container-internal addresses; the ones in .env are for running on the host.
+      DATABASE_URL: postgres://${POSTGRES_USER:-recsys}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in services/.env}@postgres:5432/${POSTGRES_DB:-recsys}
+      REDIS_URL: redis://redis:6379/0
+      QDRANT_URL: http://qdrant:6333
+      INGEST_SCHEDULE: ${INGEST_SCHEDULE:-0 3 * * 0}
+      INGEST_ARGS: ${INGEST_ARGS:-}
+    restart: unless-stopped
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+      qdrant:
+        condition: service_started
 
   redis:
     image: redis:7-alpine
