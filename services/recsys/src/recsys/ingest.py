@@ -33,6 +33,7 @@ from redis.asyncio import Redis
 from recsys.config import get_settings
 from recsys.embeddings import GeminiEmbedder, QuotaExhausted
 from recsys.fingerprint import embedding_fingerprint
+from recsys.run_lock import exclusive_run
 from recsys.vector_index import ensure_collection, sync_movies
 from recsys.worker import rebuild_users, users_referencing
 
@@ -162,6 +163,7 @@ class RunStats:
     tokens: int = 0
     failed: int = 0
     embed_failed: int = 0
+    without_vector: int = 0
     quota_hit: bool = False
     embedded_ids: list[int] = field(default_factory=list)
 
@@ -284,6 +286,8 @@ class IngestionPipeline:
                 row = await store_movie(conn, record, embedding, fingerprint)
 
             self.stats.processed += 1
+            if row["embedding"] is None:
+                self.stats.without_vector += 1
             if embedding is not None:
                 self.stats.embedded += 1
                 self.stats.tokens += embedding.tokens
@@ -375,20 +379,103 @@ async def refresh_tastes(pool: asyncpg.Pool, redis: Redis, movie_ids, dim: int) 
     return await rebuild_users(pool, redis, users, dim)
 
 
-async def record_run(pool: asyncpg.Pool, stats: RunStats, cost: float, duration: float, status: str):
+async def record_run(
+    pool: asyncpg.Pool, stats: RunStats, cost: float, duration: float, status: str
+) -> None:
+    """Spec 001 · RF-29: one row per run, whatever its outcome."""
     async with pool.acquire() as conn:
         await conn.execute(
             """
-            INSERT INTO pipeline_runs (task_name, movies_processed, total_tokens,
+            INSERT INTO pipeline_runs (task_name, movies_processed, movies_embedded,
+                                       movies_without_vector, movies_failed, total_tokens,
                                        estimated_cost_usd, duration_seconds, status)
-            VALUES ('ingest', $1, $2, $3, $4, $5)
+            VALUES ('ingest', $1, $2, $3, $4, $5, $6, $7, $8)
             """,
             stats.processed,
+            stats.embedded,
+            stats.without_vector,
+            stats.failed,
             stats.tokens,
             cost,
             duration,
             status,
         )
+
+
+@dataclass
+class RunReport:
+    status: str
+    stats: RunStats
+    indexed: int = 0
+    rebuilt: int = 0
+    cost: float = 0.0
+    duration: float = 0.0
+
+
+def final_status(stats: RunStats) -> str:
+    if stats.quota_hit:
+        return "quota_reached"
+    if stats.failed or stats.embed_failed:
+        return "partial"
+    return "success"
+
+
+async def run_ingestion(
+    *,
+    pool: asyncpg.Pool,
+    dsn: str,
+    tmdb,
+    embedder,
+    qdrant: AsyncQdrantClient,
+    redis: Redis,
+    size: int,
+    dim: int,
+    collection: str,
+    cost_per_1k_tokens: float,
+) -> RunReport:
+    """One complete ingestion: lock, load, index, recount tastes and record the run.
+
+    The run row is written even if the run raises, so spent tokens are never lost from
+    the log; the exception still propagates.
+    """
+    started = time.perf_counter()
+    async with exclusive_run(dsn) as acquired:
+        if not acquired:
+            report = RunReport("skipped_concurrent_run", RunStats(), duration=time.perf_counter() - started)
+            log.warning("another catalog run is in progress; this one does nothing")
+            await record_run(pool, report.stats, 0.0, report.duration, report.status)
+            return report
+
+        report = RunReport("failed", RunStats())
+        try:
+            pipeline = IngestionPipeline(pool, tmdb, embedder)
+            report.stats = pipeline.stats
+            rows = await pipeline.run(size)
+
+            await ensure_collection(qdrant, collection, dim)
+            report.indexed = await sync_movies(qdrant, collection, rows)
+            # Users who rated a movie before its vector existed or changed (RF-19).
+            report.rebuilt = await refresh_tastes(pool, redis, report.stats.embedded_ids, dim)
+            report.status = final_status(report.stats)
+        finally:
+            report.duration = time.perf_counter() - started
+            report.cost = report.stats.tokens / 1000 * cost_per_1k_tokens
+            await record_run(pool, report.stats, report.cost, report.duration, report.status)
+            log.info(
+                "%s: %d stored, %d embedded, %d without vector, %d failed, %d indexed, "
+                "%d users rebuilt, %d tokens ($%.4f), %.1fs",
+                report.status,
+                report.stats.processed,
+                report.stats.embedded,
+                report.stats.without_vector,
+                report.stats.failed,
+                report.indexed,
+                report.rebuilt,
+                report.stats.tokens,
+                report.cost,
+                report.duration,
+            )
+    return report
 
 
 async def main() -> None:
@@ -400,59 +487,29 @@ async def main() -> None:
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
     settings = get_settings()
-    started = time.perf_counter()
-
     pool = await asyncpg.create_pool(settings.database_url, init=register_vector, max_size=10)
     qdrant = AsyncQdrantClient(url=settings.qdrant_url)
     redis = Redis.from_url(settings.redis_url)
-    embedder = GeminiEmbedder(
-        settings.gemini_api_key, settings.embedding_model, settings.embedding_dim
-    )
-    stats = RunStats()
-    status = "failed"
-    indexed = rebuilt = 0
     try:
         async with httpx.AsyncClient(timeout=20) as http:
-            pipeline = IngestionPipeline(pool, TMDBClient(http, settings.tmdb_api_key), embedder)
-            stats = pipeline.stats
-            rows = await pipeline.run(args.size or settings.catalog_size)
-
-        await ensure_collection(qdrant, settings.qdrant_collection, settings.embedding_dim)
-        indexed = await sync_movies(qdrant, settings.qdrant_collection, rows)
-
-        # Users who rated a movie before its vector existed or changed are recounted (RF-19).
-        rebuilt = await refresh_tastes(pool, redis, stats.embedded_ids, settings.embedding_dim)
-
-        if stats.quota_hit:
-            status = "quota_reached"
-        elif stats.failed or stats.embed_failed:
-            status = "partial"
-        else:
-            status = "success"
-    finally:
-        # Recorded even when the run crashes, so spent tokens are never lost from the log.
-        duration = time.perf_counter() - started
-        cost = stats.tokens / 1000 * settings.cost_per_1k_tokens
-        try:
-            await record_run(pool, stats, cost, duration, status)
-        finally:
-            log.info(
-                "%s: %d stored, %d embedded, %d without vector, %d failed, %d indexed in Qdrant, "
-                "%d users rebuilt, %d tokens ($%.4f), %.1fs",
-                status,
-                stats.processed,
-                stats.embedded,
-                stats.embed_failed,
-                stats.failed,
-                indexed,
-                rebuilt,
-                stats.tokens,
-                cost,
-                duration,
+            await run_ingestion(
+                pool=pool,
+                dsn=settings.database_url,
+                tmdb=TMDBClient(http, settings.tmdb_api_key),
+                embedder=GeminiEmbedder(
+                    settings.gemini_api_key, settings.embedding_model, settings.embedding_dim
+                ),
+                qdrant=qdrant,
+                redis=redis,
+                size=args.size or settings.catalog_size,
+                dim=settings.embedding_dim,
+                collection=settings.qdrant_collection,
+                cost_per_1k_tokens=settings.cost_per_1k_tokens,
             )
-            await pool.close()
-            await qdrant.close()
-            await redis.aclose()
+    finally:
+        await pool.close()
+        await qdrant.close()
+        await redis.aclose()
 
 
 if __name__ == "__main__":

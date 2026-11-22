@@ -1,6 +1,6 @@
 # Tareas: Spec 001, ingesta del catálogo y vectores de películas
 
-Estado: EN CURSO · 11/24 · deriva de `spec.md` y `plan.md` de esta carpeta.
+Estado: EN CURSO · 14/24 · deriva de `spec.md` y `plan.md` de esta carpeta.
 
 Orden: esquema → selección y huella → exclusión y registro → índice → avisos → programación
 → tests de lo ya implementado → cierre. Dentro de cada tarea, el test va antes que el código
@@ -48,6 +48,8 @@ Comandos: desde `services/recsys/`, `uv run pytest` y `uvx ruff check src tests`
 
 - [x] **T5: Verificación del bloque A**
   Hecho cuando: suite completa y lint en verde.
+  Evidencia (2026-11-22): 81 passed; ruff sin errores. Hallazgo: el cliente de Qdrant
+  (1.20.0) avisa que es incompatible con el servidor (1.13.4); se trata en el bloque D.
   Evidencia (2026-11-22): 77 passed; ruff sin errores. Los tests de integración del bloque
   corren en una base temporal migrada con dbmate (`tests/conftest.py`), no en la de desarrollo.
   Evidencia (2026-11-22): 56 passed; ruff sin errores.
@@ -104,21 +106,26 @@ Comandos: desde `services/recsys/`, `uv run pytest` y `uvx ruff check src tests`
 
 ## Bloque C: exclusión y registro
 
-- [ ] **T12: Módulo `run_lock`**
+- [x] **T12: Módulo `run_lock`**
   Advisory lock de sesión con clave fija en una conexión dedicada.
   RF: RF-8.
   Hecho cuando: test de integración: dos corridas simultáneas; la segunda termina sin
   procesar nada y registra `skipped_concurrent_run`; al cerrar la conexión de la primera,
   el lock queda libre.
+  Evidencia (2026-11-22): `test_a_second_run_while_one_is_in_progress_does_nothing` en
+  verde. El cuerpo de `main()` pasó a `run_ingestion(...)` con dependencias inyectables.
 
-- [ ] **T13: Conteos del registro**
+- [x] **T13: Conteos del registro**
   Escribir `movies_embedded`, `movies_without_vector` y `movies_failed`.
   RF: RF-29.
   Hecho cuando: test de integración: una corrida con una película sin vector y otra fallida
   deja los conteos correctos; una corrida que lanza una excepción queda registrada como
   `failed`.
+  Evidencia (2026-11-22): `test_the_run_record_has_every_count`,
+  `test_a_run_that_crashes_is_still_recorded_as_failed` y
+  `test_a_clean_run_indexes_its_movies` en verde.
 
-- [ ] **T14: Verificación del bloque C**
+- [x] **T14: Verificación del bloque C**
   Hecho cuando: suite completa y lint en verde.
 
 ## Bloque D: índice de búsqueda
