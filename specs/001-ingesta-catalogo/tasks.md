@@ -1,6 +1,6 @@
 # Tareas: Spec 001, ingesta del catálogo y vectores de películas
 
-Estado: PENDIENTE · 0/24 · deriva de `spec.md` y `plan.md` de esta carpeta.
+Estado: EN CURSO · 1/24 · deriva de `spec.md` y `plan.md` de esta carpeta.
 
 Orden: esquema → selección y huella → exclusión y registro → índice → avisos → programación
 → tests de lo ya implementado → cierre. Dentro de cada tarea, el test va antes que el código
@@ -13,13 +13,15 @@ Comandos: desde `services/recsys/`, `uv run pytest` y `uvx ruff check src tests`
 
 ## Bloque A: migraciones (D-07)
 
-- [ ] **T1: Servicio `migrate` y migración base**
+- [x] **T1: Servicio `migrate` y migración base**
   Servicio `migrate` en `docker-compose.yml` con la imagen de dbmate, apuntando a
   `postgres/migrations/`. Migración `20261122000001_baseline.sql` = `init/001_schema.sql`
   más `last_event_id`, con su sección `-- migrate:down`.
   RF: — (plan 3.1).
   Hecho cuando: `docker compose run --rm migrate up` aplica la base sobre la base de
   desarrollo sin error y `SELECT count(*) FROM movies` sigue devolviendo 20.
+  Evidencia (2026-11-22): `Applied: 20261122000001_baseline.sql`; `migrate status` →
+  Applied 1, Pending 0; `movies` → 20 filas, 20 con vector; `last_event_id` presente.
 
 - [ ] **T2: Migración de huella y conteos**
   `20261122000002_ingest_fingerprint_and_run_counts.sql`: `movies.embedding_fingerprint`
