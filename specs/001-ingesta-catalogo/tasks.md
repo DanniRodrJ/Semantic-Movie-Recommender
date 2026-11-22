@@ -1,6 +1,6 @@
 # Tareas: Spec 001, ingesta del catálogo y vectores de películas
 
-Estado: EN CURSO · 2/24 · deriva de `spec.md` y `plan.md` de esta carpeta.
+Estado: EN CURSO · 5/24 · deriva de `spec.md` y `plan.md` de esta carpeta.
 
 Orden: esquema → selección y huella → exclusión y registro → índice → avisos → programación
 → tests de lo ya implementado → cierre. Dentro de cada tarea, el test va antes que el código
@@ -32,17 +32,23 @@ Comandos: desde `services/recsys/`, `uv run pytest` y `uvx ruff check src tests`
   Evidencia (2026-11-22): up → 4 columnas nuevas presentes; rollback → solo queda
   `movies_processed`; up → las 4 de nuevo; `movies` sigue con 20 filas y 20 vectores.
 
-- [ ] **T3: Retirar `init/` del servicio `postgres`**
+- [x] **T3: Retirar `init/` del servicio `postgres`**
   Quitar el volumen `./postgres/init` y borrar la carpeta.
   Hecho cuando: `grep -rn "postgres/init" services/` no devuelve nada.
+  Evidencia (2026-11-22): el grep no devuelve nada; `docker compose config` válido.
 
-- [ ] **T4: Test de esquema reproducible**
+- [x] **T4: Test de esquema reproducible**
   Test de integración: crea una base temporal, aplica las migraciones con dbmate y compara
   `pg_dump --schema-only` con la base de desarrollo; borra la base temporal al final.
   Hecho cuando: el test pasa y falla si se agrega a mano una columna a la base de desarrollo.
+  Evidencia (2026-11-22): `tests/test_migrations.py` pasa. Con una columna `zz_manual_probe`
+  agregada a mano falla mostrándola, y vuelve a pasar al quitarla. En su primera corrida
+  detectó una diferencia real: `last_event_id` quedaba en otra posición en una base nueva;
+  se corrigió la migración base para agregarla con `ALTER`, como en desarrollo.
 
-- [ ] **T5: Verificación del bloque A**
+- [x] **T5: Verificación del bloque A**
   Hecho cuando: suite completa y lint en verde.
+  Evidencia (2026-11-22): 56 passed; ruff sin errores.
 
 ## Bloque B: selección y huella
 

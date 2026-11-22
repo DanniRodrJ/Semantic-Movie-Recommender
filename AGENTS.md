@@ -28,6 +28,7 @@ retiran `streaming_service/` y el compose de la raíz.
 
 Desde `services/`:
 - Levantar infraestructura: `docker compose up -d`
+- Aplicar migraciones: `docker compose run --rm migrate` (revertir la última: `… migrate rollback`)
 - Estado: `docker compose ps`
 
 Desde `services/recsys/`:

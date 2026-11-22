@@ -97,8 +97,6 @@ CREATE TABLE IF NOT EXISTS user_taste_state (
     neg_weight  DOUBLE PRECISION NOT NULL DEFAULT 0,
     window_ids  BIGINT[] NOT NULL DEFAULT '{}',
     version     BIGINT NOT NULL DEFAULT 0,
-    -- Last Redis Stream entry applied; redelivered events at or before it are skipped.
-    last_event_id TEXT,
     updated_at  TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
@@ -126,7 +124,9 @@ CREATE TABLE IF NOT EXISTS pipeline_runs (
     created_at         TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
--- Added by hand on the development database before migrations existed.
+-- Last Redis Stream entry applied; redelivered events at or before it are skipped.
+-- Added with ALTER (not in CREATE TABLE) so a fresh database gets the same column
+-- order as the development database, where it was added by hand before migrations.
 ALTER TABLE user_taste_state ADD COLUMN IF NOT EXISTS last_event_id TEXT;
 
 -- migrate:down
