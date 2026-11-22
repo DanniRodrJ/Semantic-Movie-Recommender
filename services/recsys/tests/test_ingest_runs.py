@@ -242,3 +242,44 @@ def test_an_alert_that_fails_does_not_change_the_run(migrated_db):
         assert run["status"] == "quota_reached"
 
     run_env(migrated_db, body)
+
+
+# ---------------------------------------------------------------- T22 · RF-5, RF-26
+
+def test_a_movie_that_leaves_the_top_stays_in_the_catalog_and_the_index(migrated_db):
+    catalog = {13001: details(13001), 13002: details(13002)}
+
+    async def body(env):
+        await env.ingest(FakeTMDB([[13001, 13002]], catalog))
+        await env.ingest(FakeTMDB([[13001]], catalog))  # 13002 left the top
+
+        async with env.pool.acquire() as conn:
+            kept = await conn.fetchrow(
+                "SELECT id, embedding IS NOT NULL AS has_vector FROM movies WHERE tmdb_id = 13002"
+            )
+        assert kept is not None and kept["has_vector"]
+        (point,) = await env.qdrant.retrieve(env.collection, [kept["id"]])
+        assert point.payload["title"] == "Movie 13002"
+        assert (await env.qdrant.count(env.collection)).count == 2
+
+    run_env(migrated_db, body)
+
+
+def test_changed_movie_data_is_republished_without_a_new_vector(migrated_db):
+    tmdb = FakeTMDB([[13101]])
+
+    async def body(env):
+        await env.ingest(tmdb)
+        # The rating is not part of the embedded text: the vector stays, the payload changes.
+        tmdb.catalog[13101] = {**details(13101), "vote_average": 9.1}
+        embedder = FakeEmbedder()
+        report = await env.ingest(tmdb, embedder)
+
+        assert embedder.calls == 0
+        assert report.indexed == 1
+        async with env.pool.acquire() as conn:
+            movie_id = await conn.fetchval("SELECT id FROM movies WHERE tmdb_id = 13101")
+        (point,) = await env.qdrant.retrieve(env.collection, [movie_id])
+        assert point.payload["vote_average"] == pytest.approx(9.1)
+
+    run_env(migrated_db, body)

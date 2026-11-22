@@ -1,6 +1,6 @@
 # Tareas: Spec 001, ingesta del catálogo y vectores de películas
 
-Estado: EN CURSO · 21/24 · deriva de `spec.md` y `plan.md` de esta carpeta.
+Estado: EN CURSO · 22/24 · deriva de `spec.md` y `plan.md` de esta carpeta.
 
 Orden: esquema → selección y huella → exclusión y registro → índice → avisos → programación
 → tests de lo ya implementado → cierre. Dentro de cada tarea, el test va antes que el código
@@ -212,11 +212,18 @@ Comandos: desde `services/recsys/`, `uv run pytest` y `uvx ruff check src tests`
 
 ## Bloque G: tests de lo ya implementado
 
-- [ ] **T22: Tests de RF-2, RF-3, RF-5 y RF-26**
+- [x] **T22: Tests de RF-2, RF-3, RF-5 y RF-26**
   RF-2 y RF-3: los parámetros enviados a TMDB (`include_adult=false`, `language=en-US`).
   RF-5: una película guardada que sale del listado sigue en el catálogo y en el índice.
   RF-26: una película con datos cambiados se vuelve a publicar.
   Hecho cuando: los cuatro tests en verde.
+  Evidencia (2026-11-22): RF-2 y RF-3 ya los cubría
+  `test_tmdb_is_asked_for_english_without_adult_content` (bloque B). Nuevos en
+  `tests/test_ingest_runs.py`: `test_a_movie_that_leaves_the_top_stays_in_the_catalog_and_the_index`
+  (RF-5) y `test_changed_movie_data_is_republished_without_a_new_vector` (RF-26). Como
+  cubren comportamiento ya implementado, se verificó que protegen algo: con el
+  comportamiento roto a propósito (borrar las que salen del top; publicar solo vectores
+  nuevos) cada test falla, y pasa al restaurar el código. Suite: 99 passed; ruff sin errores.
 
 ## Cierre
 

@@ -15,7 +15,7 @@ acotados que no necesitan spec van en `changes/` (FTD).
 
 | Spec | Módulo | Estado |
 |---|---|---|
-| 001 | Ingesta del catálogo y vectores de películas (`001-ingesta-catalogo`) | Spec y plan APROBADOS · tareas 21/24 · bloques A a F hechos |
+| 001 | Ingesta del catálogo y vectores de películas (`001-ingesta-catalogo`) | Spec y plan APROBADOS · tareas 22/24 · bloques A a G hechos · falta el cierre |
 | 002 | Worker de gustos: eventos e índice de preferencias | Código hecho · **spec pendiente (spec-anchored)** |
 | 003 | API de cuentas e interacciones | Pendiente |
 | 004 | Servicio de lectura: búsqueda y recomendaciones | Pendiente |
