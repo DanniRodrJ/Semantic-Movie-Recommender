@@ -365,3 +365,43 @@ def test_rebuild_counts_a_movie_that_got_its_vector_later():
         assert_matches(after, expected, await env.stored_centroid(user))
 
     run(body)
+
+
+async def last_events(env, user_id) -> dict[int, str]:
+    async with env.pool.acquire() as conn:
+        rows = await conn.fetch(
+            "SELECT movie_id, last_event_id FROM user_movie_last_event WHERE user_id = $1", user_id
+        )
+    return {r["movie_id"]: r["last_event_id"] for r in rows}
+
+
+def test_the_last_event_per_movie_is_recorded_with_the_interaction():
+    """Spec 002 · T2 · RF-5, RF-31: needed to skip superseded dead-letters on replay."""
+
+    async def body(env):
+        user = await env.new_user()
+        a, b = await env.embedded_movies(2)
+        await publish(env.redis, user, a, EventType.FAVORITE_ON, PARTITIONS)
+        await publish(env.redis, user, b, EventType.WATCHED, PARTITIONS)
+        last_a = await publish(env.redis, user, a, EventType.FAVORITE_OFF, PARTITIONS)
+        stream, entries = await env.read_batch(user)
+        assert await env.worker().handle_batch(stream, entries) is False
+
+        ids = [e[0].decode() if isinstance(e[0], bytes) else e[0] for e in entries]
+        assert await last_events(env, user) == {a: last_a, b: ids[1]}
+
+    run(body)
+
+
+def test_a_failed_transaction_records_no_last_event():
+    async def body(env):
+        user = await env.new_user()
+        (a,) = await env.embedded_movies(1)
+        await publish(env.redis, user, a, EventType.FAVORITE_ON, PARTITIONS)
+        await publish(env.redis, user, 999_999_999, EventType.FAVORITE_ON, PARTITIONS)  # no such movie
+        stream, entries = await env.read_batch(user)
+        assert await env.worker().handle_batch(stream, entries) is True
+
+        assert await last_events(env, user) == {}
+
+    run(body)

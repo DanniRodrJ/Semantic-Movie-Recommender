@@ -1,6 +1,6 @@
 # Tareas: Spec 002, worker de gustos
 
-Estado: EN CURSO · 1/20 · deriva de `spec.md` y `plan.md` de esta carpeta.
+Estado: EN CURSO · 3/20 · deriva de `spec.md` y `plan.md` de esta carpeta.
 
 Orden: esquema → reintentos → descartes → avisos → reproceso → reconstrucción y tests de
 lo ya implementado → servicio y medición → cierre. Dentro de cada tarea, el test va antes
@@ -26,14 +26,21 @@ Comandos: desde `services/recsys/`, `uv run pytest` y `uvx ruff check src tests`
   `migrate status` → Applied 3, Pending 0; `movies` sigue con 526 filas. Suite: 107
   passed (las 2 advertencias son de `google-genai`); ruff sin errores.
 
-- [ ] **T2: El worker registra el último evento por película**
+- [x] **T2: El worker registra el último evento por película**
   `apply_user_events` hace upsert en `user_movie_last_event` dentro de la misma transacción.
   RF: RF-5, RF-31.
   Hecho cuando: un test aplica dos eventos sobre la misma película y la fila guarda el
   identificador del segundo; un evento que hace fallar la transacción no deja fila.
+  Evidencia (2026-11-22): `record_interaction` hace el upsert en la misma conexión y
+  transacción. Tests nuevos en `tests/test_worker.py`:
+  `test_the_last_event_per_movie_is_recorded_with_the_interaction` (en rojo antes del
+  código, en verde después) y `test_a_failed_transaction_records_no_last_event` (ya pasaba
+  antes porque no se escribía nada; queda como guarda de que la fila no sobrevive a un
+  rollback).
 
-- [ ] **T3: Verificación del bloque A**
+- [x] **T3: Verificación del bloque A**
   Hecho cuando: suite completa y ruff en verde.
+  Evidencia (2026-11-22): 109 passed; ruff sin errores.
 
 ## Bloque B: reintentos por usuario
 

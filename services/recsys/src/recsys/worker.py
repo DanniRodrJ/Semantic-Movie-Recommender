@@ -105,6 +105,17 @@ async def record_interaction(conn, event: Event) -> None:
             movie,
             event.occurred_at,
         )
+    # Spec 002 · RF-31: lets a replayed dead-letter know a later event superseded it.
+    await conn.execute(
+        """
+        INSERT INTO user_movie_last_event (user_id, movie_id, last_event_id)
+        VALUES ($1, $2, $3)
+        ON CONFLICT (user_id, movie_id) DO UPDATE SET last_event_id = EXCLUDED.last_event_id
+        """,
+        user,
+        movie,
+        event.stream_id,
+    )
 
 
 async def apply_user_events(conn, user_id: int, events: list[Event], dim: int) -> TasteState:
