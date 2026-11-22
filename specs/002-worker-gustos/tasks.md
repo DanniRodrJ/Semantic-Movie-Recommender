@@ -1,0 +1,158 @@
+# Tareas: Spec 002, worker de gustos
+
+Estado: PENDIENTE · 0/20 · deriva de `spec.md` y `plan.md` de esta carpeta.
+
+Orden: esquema → reintentos → descartes → avisos → reproceso → reconstrucción y tests de
+lo ya implementado → servicio y medición → cierre. Dentro de cada tarea, el test va antes
+que el código (skill `tdd-enforcer`). Ningún bloque se da por hecho sin su verificación en
+verde.
+
+Comandos: desde `services/recsys/`, `uv run pytest` y `uvx ruff check src tests`; desde
+`services/`, `docker compose …`.
+
+---
+
+## Bloque A: esquema
+
+- [ ] **T1: Migración `user_movie_last_event`**
+  `20261122000003_user_movie_last_event.sql` con la tabla del plan §3.2 y su `down`.
+  RF: RF-31 (plan §3.2).
+  Hecho cuando: `migrate up`, `migrate rollback` y `migrate up` terminan sin error sobre la
+  base de desarrollo, la tabla existe al final y `test_migrations.py` sigue en verde.
+
+- [ ] **T2: El worker registra el último evento por película**
+  `apply_user_events` hace upsert en `user_movie_last_event` dentro de la misma transacción.
+  RF: RF-5, RF-31.
+  Hecho cuando: un test aplica dos eventos sobre la misma película y la fila guarda el
+  identificador del segundo; un evento que hace fallar la transacción no deja fila.
+
+- [ ] **T3: Verificación del bloque A**
+  Hecho cuando: suite completa y ruff en verde.
+
+## Bloque B: reintentos por usuario
+
+- [ ] **T4: Espera creciente e intentos persistentes (`retry.py`)**
+  Función de espera (base 0.5 s, se duplica, tope 30 s, variación aleatoria inyectable) y
+  registro de intentos en `worker:attempts:{partición}` (`HINCRBY`, borrar al confirmar).
+  RF: RF-20, RF-23, RNF-2.
+  Hecho cuando: tests de unidades muestran que la espera crece, respeta el tope y varía; un
+  test de integración cuenta 2 intentos, crea otro objeto de registro y lee 2.
+
+- [ ] **T5: Apartar solo al usuario que falló**
+  `TasteWorker` deja de frenar la partición: aparta al usuario hasta `reintentar_en`, sigue
+  leyendo eventos nuevos, deja pendientes los del usuario apartado y relee pendientes
+  paginando cuando vence el plazo. Se quita `RETRY_DELAY_SECONDS` y el `asyncio.sleep`.
+  RF: RF-2, RF-20, RF-21, RF-22, RF-23.
+  Hecho cuando: tests nuevos en verde: (a) un usuario que falla no retrasa a otro de la
+  misma partición; (b) los eventos posteriores del usuario que falla se aplican después del
+  que falló y en orden; (c) al quinto intento el evento va a descartados y los posteriores
+  se aplican; (d) los intentos siguen contando tras recrear el worker. El test actual
+  `test_a_failing_event_is_retried_then_dead_lettered_and_later_events_still_apply` sigue
+  en verde.
+
+- [ ] **T6: Pendientes primero al arrancar**
+  RF: RF-8.
+  Hecho cuando: un test deja eventos entregados sin confirmar, publica eventos nuevos,
+  arranca un worker nuevo y comprueba que los pendientes se aplicaron antes.
+
+- [ ] **T7: Verificación del bloque B**
+  Hecho cuando: suite y ruff en verde, y
+  `grep -n "asyncio.sleep" src/recsys/worker.py src/recsys/retry.py` no devuelve nada.
+
+## Bloque C: descartes
+
+- [ ] **T8: Formato del descartado (`dead_letters.py`)**
+  Campos `reason`, `error` (500 caracteres, pasado por `redact`), `attempts` y `dead_at`
+  (plan §3.3) en los tres caminos: mal formado, referencia inexistente y agotado.
+  RF: RF-24, RF-26, RNF-4.
+  Hecho cuando: tests comprueban los campos en los tres caminos y que un error con un token
+  de Telegram de ejemplo queda tapado.
+
+- [ ] **T9: Referencias inexistentes sin reintentos**
+  Consulta por lote de usuarios y películas existentes antes de la transacción;
+  `ForeignKeyViolationError` también cuenta como `missing_reference`.
+  RF: RF-25.
+  Hecho cuando: tests con usuario inexistente, película inexistente y un `favorite_off` de
+  película inexistente: cada uno va a descartados al primer intento con `missing_reference`,
+  y los demás eventos de ese usuario se aplican.
+
+- [ ] **T10: Verificación del bloque C**
+  Hecho cuando: suite y ruff en verde.
+
+## Bloque D: avisos
+
+- [ ] **T11: Avisos agrupados**
+  Contadores en `worker:dead:pending`, `SET NX PX` sobre `worker:dead:cooldown`, tarea que
+  espera el vencimiento con `wait_for` y devolución de contadores si Telegram falla. Texto
+  del plan §3.6. Reloj y envío inyectables.
+  RF: RF-27, RF-28, RF-29, RNF-4.
+  Hecho cuando: tests en verde: (a) tres descartes en el intervalo producen un aviso con
+  total 3 y el motivo más frecuente; (b) los descartes del intervalo llegan en el siguiente
+  aviso; (c) con dos objetos de aviso compartiendo Redis se envía uno solo; (d) un envío
+  fallido no corta el procesamiento, se registra sin el token y la cantidad pasa al
+  siguiente aviso.
+
+- [ ] **T12: Verificación del bloque D**
+  Hecho cuando: suite y ruff en verde.
+
+## Bloque E: reproceso
+
+- [ ] **T13: Comando `--replay` y `--dry-run`**
+  Recorre `events:dead` por páginas; deja los mal formados; borra los superados
+  (`user_movie_last_event` posterior a `source_id`) registrándolos en el log; republica y
+  borra el resto en una transacción de Redis; imprime el resumen.
+  RF: RF-30, RF-31, RF-32.
+  Hecho cuando: tests en verde: (a) un descartado se republica, se aplica y sale de
+  descartados; (b) uno superado no se aplica y sale de descartados; (c) uno mal formado se
+  queda; (d) uno que vuelve a fallar queda en descartados con el motivo nuevo; (e)
+  `--dry-run` no cambia nada.
+
+- [ ] **T14: Verificación del bloque E**
+  Hecho cuando: suite y ruff en verde.
+
+## Bloque F: reconstrucción
+
+- [ ] **T15: Reconstrucción completa con límite**
+  `rebuild_users` con semáforo del tamaño del pool. Tests de lo ya implementado.
+  RF: RF-17, RF-33, RF-34, RNF-3.
+  Hecho cuando: tests en verde: (a) con las claves `taste:*` borradas, `--rebuild` las
+  vuelve a publicar todas, iguales al recálculo; (b) un lote de eventos y una
+  reconstrucción del mismo usuario lanzados a la vez dan el mismo vector que recalcular
+  desde cero (tolerancia 1e-9); (c) nunca hay más tareas simultáneas que el límite.
+
+## Bloque G: servicio y medición
+
+- [ ] **T16: Servicio `worker` en el compose**
+  Plan §5. Apagado limpio con `SIGTERM`.
+  RF: RF-7.
+  Hecho cuando: `docker compose up -d worker` lo deja corriendo; `docker compose kill -s
+  SIGTERM worker` lo detiene sin errores en el log; tras `docker compose restart worker`
+  vuelve a consumir.
+
+- [ ] **T17: Latencia medida y prueba de carga**
+  El worker guarda la latencia de cada evento aplicado en `worker:latency_ms`;
+  `scripts/load_worker.py` crea usuarios `loadtest-*`, publica a ritmo fijado, muestra p50,
+  p95 y p99 y borra sus usuarios.
+  RF: RNF-1.
+  Hecho cuando: un test comprueba que la latencia se registra; el script, contra el
+  servicio del compose, muestra p95 ≤ 2 s a 200 eventos por segundo durante 60 s, y al
+  terminar no queda ningún usuario `loadtest-*`.
+
+## Bloque H: cierre
+
+- [ ] **T18: Verificación real de punta a punta**
+  Con el servicio del compose y la base de desarrollo: eventos reales cambian `taste:*`; se
+  fuerzan descartados (película inexistente) y llega un aviso de Telegram; un reproceso
+  republica uno y salta uno superado.
+  RF: criterios de finalización.
+  Hecho cuando: las tres cosas quedan anotadas aquí con su evidencia y la usuaria confirma
+  que recibió el aviso.
+
+- [ ] **T19: Revisión de secretos**
+  RF: RNF-4.
+  Hecho cuando: `docker compose logs worker` y `XRANGE events:dead - +` no contienen el
+  token de Telegram ni contraseñas (búsqueda sin imprimir los valores).
+
+- [ ] **T20: Trazabilidad y estado**
+  Hecho cuando: el apéndice de `spec.md` lista cada RF y RNF con su test o verificación
+  real, y `spec.md`, este archivo y `specs/README.md` dicen COMPLETADA.

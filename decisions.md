@@ -8,7 +8,9 @@ Estados: **PENDIENTE** (nadie decidió) · **A RATIFICAR** (el agente la aplicó
 
 ## Pendientes
 
-Ninguna.
+| ID | Decisión | Estado | Notas |
+|---|---|---|---|
+| — | Ninguna | | |
 
 ## Pospuestas
 
@@ -39,3 +41,10 @@ Ninguna.
 | D-18 | Las películas que salen del top se quedan en el catálogo | 2026-11-22 | Spec 001 |
 | D-19 | Aviso por Telegram solo si la corrida falla o se agota la cuota | 2026-11-22 | Spec 001 |
 | D-20 | La ingesta semanal la lanza supercronic en un contenedor de la imagen `recsys` (domingo 03:00 UTC, configurable) | 2026-11-22 | Spec 001, plan §5 |
+| D-21 | Frescura de los gustos: p95 ≤ 2 s desde que se publica el evento hasta que se refleja el vector | 2026-11-22 | Spec 002 · RNF-1 |
+| D-22 | El worker corre como servicio siempre activo en el compose; los descartados generan aviso por Telegram y se pueden reprocesar con un comando | 2026-11-22 | Spec 002 |
+| D-23 | Los avisos de descartados se agrupan: como máximo uno cada 15 minutos, con la cantidad y el motivo más frecuente | 2026-11-22 | Spec 002 |
+| D-24 | Un evento de una película o un usuario que no existe va directo a descartados, sin reintentos | 2026-11-22 | Spec 002 |
+| D-25 | Al reprocesar un descartado, se salta si el usuario ya tiene un evento posterior sobre esa misma película | 2026-11-22 | Spec 002 |
+| D-26 | La hora de una vista es el momento en que se publica el evento, no una hora enviada por el cliente | 2026-11-22 | Ratificada. Spec 002 |
+| D-27 | Cada partición de eventos guarda como máximo ~1 millón; si se supera con el worker detenido, los más viejos se borran sin procesar | 2026-11-22 | Ratificada. Spec 002 · `STREAM_MAXLEN` en `events.py` |
