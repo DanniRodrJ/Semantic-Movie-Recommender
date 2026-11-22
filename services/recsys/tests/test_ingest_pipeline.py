@@ -234,6 +234,74 @@ def test_a_per_minute_limit_fails_one_movie_and_the_others_continue(migrated_db)
     run_with_db(migrated_db, body)
 
 
+# ---------------------------------------------------------------- T24 · RF-12, RF-14, RF-15, RF-16
+
+def test_an_existing_movie_is_updated_without_a_duplicate(migrated_db):
+    catalog = {3201: details(3201)}
+    tmdb = FakeTMDB([[3201]], catalog)
+
+    async def body(pool):
+        await ingest(pool, tmdb, FakeEmbedder(), size=1)
+        catalog[3201] = {**details(3201), "title": "Renamed"}
+        await ingest(pool, tmdb, FakeEmbedder(), size=1)
+        async with pool.acquire() as conn:
+            rows = await conn.fetch("SELECT title FROM movies WHERE tmdb_id = 3201")
+        assert [r["title"] for r in rows] == ["Renamed"]
+
+    run_with_db(migrated_db, body)
+
+
+def test_same_title_and_year_get_distinct_slugs(migrated_db):
+    catalog = {i: {**details(i), "title": "Twin"} for i in (3301, 3302)}
+    tmdb = FakeTMDB([[3301]], catalog)
+    later = FakeTMDB([[3302]], catalog)
+
+    async def body(pool):
+        await ingest(pool, tmdb, FakeEmbedder(), size=1)
+        await ingest(pool, later, FakeEmbedder(), size=1)
+        async with pool.acquire() as conn:
+            slugs = dict(await conn.fetch("SELECT tmdb_id, slug FROM movies ORDER BY tmdb_id"))
+        assert slugs == {3301: "twin-2020", 3302: "twin-2020-3302"}
+
+    run_with_db(migrated_db, body)
+
+
+def test_the_vector_combines_text_and_poster_and_falls_back_to_text(migrated_db):
+    catalog = {
+        3401: details(3401),  # poster downloads
+        3402: details(3402, poster=None),  # no poster
+        3403: details(3403, poster="/broken.jpg"),  # poster download fails
+    }
+
+    class PosterTMDB(FakeTMDB):
+        async def get_poster(self, poster_path):
+            return None if poster_path == "/broken.jpg" else poster_path.encode()
+
+    class Recording(FakeEmbedder):
+        def __init__(self):
+            super().__init__()
+            self.inputs = {}
+
+        async def embed(self, text, image=None, task_type="RETRIEVAL_DOCUMENT"):
+            self.inputs[text.split(" (")[0]] = image
+            return await super().embed(text, image, task_type)
+
+    embedder = Recording()
+
+    async def body(pool):
+        await ingest(pool, PosterTMDB([[3401, 3402, 3403]], catalog), embedder, size=3)
+        async with pool.acquire() as conn:
+            missing = await conn.fetchval("SELECT count(*) FROM movies WHERE embedding IS NULL")
+        assert missing == 0
+        assert embedder.inputs == {
+            "Title: Movie 3401": b"/p.jpg",
+            "Title: Movie 3402": None,
+            "Title: Movie 3403": None,
+        }
+
+    run_with_db(migrated_db, body)
+
+
 # ---------------------------------------------------------------- T9 · RF-17, RF-18, RNF-1
 
 def test_unchanged_movies_make_no_gemini_calls(migrated_db):

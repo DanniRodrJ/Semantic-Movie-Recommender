@@ -15,7 +15,7 @@ acotados que no necesitan spec van en `changes/` (FTD).
 
 | Spec | Módulo | Estado |
 |---|---|---|
-| 001 | Ingesta del catálogo y vectores de películas (`001-ingesta-catalogo`) | Spec y plan APROBADOS · tareas 23/24 · bloques A a G y T23 hechos · falta T24 |
+| 001 | Ingesta del catálogo y vectores de películas (`001-ingesta-catalogo`) | COMPLETADA (2026-11-22) · 24/24 tareas |
 | 002 | Worker de gustos: eventos e índice de preferencias | Código hecho · **spec pendiente (spec-anchored)** |
 | 003 | API de cuentas e interacciones | Pendiente |
 | 004 | Servicio de lectura: búsqueda y recomendaciones | Pendiente |
@@ -26,4 +26,4 @@ acotados que no necesitan spec van en `changes/` (FTD).
 |---|---|
 | `services/recsys/src/recsys/ingest.py`, `embeddings.py`, `vector_index.py` | 001 |
 | `services/recsys/src/recsys/worker.py`, `events.py`, `rocchio.py`, `taste_store.py` | 002 |
-| `services/postgres/` (esquema) | 001 y 002 · pendiente pasar a migraciones dbmate (D-07) |
+| `services/postgres/` (esquema) | 001 y 002 · migraciones dbmate (D-07) |

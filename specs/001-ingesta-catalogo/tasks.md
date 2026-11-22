@@ -1,6 +1,6 @@
 # Tareas: Spec 001, ingesta del catálogo y vectores de películas
 
-Estado: EN CURSO · 23/24 · deriva de `spec.md` y `plan.md` de esta carpeta.
+Estado: COMPLETADA · 24/24 · deriva de `spec.md` y `plan.md` de esta carpeta.
 
 Orden: esquema → selección y huella → exclusión y registro → índice → avisos → programación
 → tests de lo ya implementado → cierre. Dentro de cada tarea, el test va antes que el código
@@ -267,7 +267,17 @@ Comandos: desde `services/recsys/`, `uv run pytest` y `uvx ruff check src tests`
   `test_a_per_minute_limit_fails_one_movie_and_the_others_continue`, rojos antes y verdes
   después. Suite: 103 passed; ruff sin errores.
 
-- [ ] **T24: Trazabilidad y estado**
+- [x] **T24: Trazabilidad y estado**
   Completar el apéndice RF → prueba de `spec.md`, marcar la spec como COMPLETADA y
   actualizar `specs/README.md`.
   Hecho cuando: cada RF y RNF tiene al menos una prueba o verificación listada.
+  Evidencia (2026-11-22): apéndice completo en `spec.md`. Al armarlo se vio que RF-12,
+  RF-14, RF-15 y RF-16 no tenían test, aunque la tabla de la spec los daba por cubiertos.
+  Se agregaron tres tests en `tests/test_ingest_pipeline.py`:
+  `test_an_existing_movie_is_updated_without_a_duplicate`,
+  `test_same_title_and_year_get_distinct_slugs` y
+  `test_the_vector_combines_text_and_poster_and_falls_back_to_text`. Como cubren
+  comportamiento ya implementado, se rompió el código a propósito (sin desempate de
+  identificador, sin actualizar el título, vector sin póster) y los tres fallaron; con el
+  código restaurado pasan. RF-6, RF-7 y RNF-3 quedan con verificación real, sin test.
+  Suite: 106 passed; ruff sin errores.
