@@ -32,3 +32,20 @@ def test_migrations_reproduce_the_development_schema(scratch_database):
     migrate(scratch_database)
     development = urlsplit(get_settings().database_url).path.lstrip("/")
     assert schema(scratch_database) == schema(development)
+
+
+def test_last_event_per_movie_table_is_keyed_by_user_and_movie(scratch_database):
+    """Spec 002 · RF-31: the worker needs the last event per (user, movie) to skip stale replays."""
+    migrate(scratch_database)
+    result = compose(
+        "exec", "-T", "postgres",
+        "sh", "-c",
+        f'psql -At -U "$POSTGRES_USER" -d {scratch_database} -c '
+        '"SELECT pg_get_constraintdef(oid) FROM pg_constraint '
+        "WHERE conrelid = 'user_movie_last_event'::regclass ORDER BY contype, conname\"",
+    )
+    assert result.returncode == 0, result.stderr
+    constraints = result.stdout.split("\n")
+    assert "PRIMARY KEY (user_id, movie_id)" in constraints
+    assert "FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE" in constraints
+    assert "FOREIGN KEY (movie_id) REFERENCES movies(id) ON DELETE CASCADE" in constraints

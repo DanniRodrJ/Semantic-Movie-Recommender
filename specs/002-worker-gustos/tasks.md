@@ -1,6 +1,6 @@
 # Tareas: Spec 002, worker de gustos
 
-Estado: PENDIENTE · 0/20 · deriva de `spec.md` y `plan.md` de esta carpeta.
+Estado: EN CURSO · 1/20 · deriva de `spec.md` y `plan.md` de esta carpeta.
 
 Orden: esquema → reintentos → descartes → avisos → reproceso → reconstrucción y tests de
 lo ya implementado → servicio y medición → cierre. Dentro de cada tarea, el test va antes
@@ -14,11 +14,17 @@ Comandos: desde `services/recsys/`, `uv run pytest` y `uvx ruff check src tests`
 
 ## Bloque A: esquema
 
-- [ ] **T1: Migración `user_movie_last_event`**
+- [x] **T1: Migración `user_movie_last_event`**
   `20261122000003_user_movie_last_event.sql` con la tabla del plan §3.2 y su `down`.
   RF: RF-31 (plan §3.2).
   Hecho cuando: `migrate up`, `migrate rollback` y `migrate up` terminan sin error sobre la
   base de desarrollo, la tabla existe al final y `test_migrations.py` sigue en verde.
+  Evidencia (2026-11-22): test nuevo
+  `test_last_event_per_movie_table_is_keyed_by_user_and_movie`, en rojo antes de la
+  migración (`relation "user_movie_last_event" does not exist`) y en verde después. Sobre
+  la base de desarrollo: up → tabla presente; rollback → ausente; up → presente;
+  `migrate status` → Applied 3, Pending 0; `movies` sigue con 526 filas. Suite: 107
+  passed (las 2 advertencias son de `google-genai`); ruff sin errores.
 
 - [ ] **T2: El worker registra el último evento por película**
   `apply_user_events` hace upsert en `user_movie_last_event` dentro de la misma transacción.
