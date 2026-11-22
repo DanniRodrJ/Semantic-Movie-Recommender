@@ -1,0 +1,367 @@
+"""Worker tests against the real Postgres and Redis from docker-compose.
+
+They use Redis database 15 and temporary users and movies that are deleted at the
+end, so they never touch real data. Skipped when the services are not running.
+"""
+
+import asyncio
+import uuid
+
+import asyncpg
+import numpy as np
+import pytest
+from pgvector.asyncpg import register_vector
+from redis.asyncio import Redis
+
+from recsys import worker as worker_module
+from recsys.config import get_settings
+from recsys.events import CONSUMER_GROUP, DEAD_LETTER_STREAM, publish, stream_for
+from recsys.rocchio import EventType, recompute
+from recsys.taste_store import redis_key
+from recsys.worker import (
+    MAX_ATTEMPTS,
+    TasteWorker,
+    load_membership,
+    rebuild_users,
+    users_referencing,
+)
+
+PARTITIONS = 4
+DIM = get_settings().embedding_dim
+TEST_REDIS_DB = 15
+
+
+def redis_test_url() -> str:
+    base = get_settings().redis_url.rsplit("/", 1)[0]
+    return f"{base}/{TEST_REDIS_DB}"
+
+
+class Env:
+    """Pool, Redis and cleanup of everything a test created."""
+
+    def __init__(self, pool, redis):
+        self.pool = pool
+        self.redis = redis
+        self.users: list[int] = []
+        self.movies: list[int] = []
+
+    async def new_user(self) -> int:
+        async with self.pool.acquire() as conn:
+            user_id = await conn.fetchval(
+                "INSERT INTO users (username, password_hash) VALUES ($1, 'x') RETURNING id",
+                f"test-{uuid.uuid4().hex[:12]}",
+            )
+        self.users.append(user_id)
+        return user_id
+
+    async def embedded_movies(self, n: int) -> list[int]:
+        async with self.pool.acquire() as conn:
+            rows = await conn.fetch(
+                "SELECT id FROM movies WHERE embedding IS NOT NULL ORDER BY id LIMIT $1", n
+            )
+        if len(rows) < n:
+            pytest.skip("run the ingestion first: not enough embedded movies")
+        return [r["id"] for r in rows]
+
+    async def movie_without_vector(self) -> int:
+        async with self.pool.acquire() as conn:
+            movie_id = await conn.fetchval(
+                """
+                INSERT INTO movies (tmdb_id, slug, title)
+                VALUES ($1, $2, 'Test movie') RETURNING id
+                """,
+                -int(uuid.uuid4().int % 1_000_000_000),
+                f"test-{uuid.uuid4().hex[:12]}",
+            )
+        self.movies.append(movie_id)
+        return movie_id
+
+    def worker(self, **kwargs) -> TasteWorker:
+        return TasteWorker(self.pool, self.redis, DIM, list(range(PARTITIONS)), PARTITIONS, **kwargs)
+
+    async def read_batch(self, user_id: int):
+        """Read new entries of the user's partition the way the worker does."""
+        stream = stream_for(user_id, PARTITIONS)
+        response = await self.redis.xreadgroup(
+            CONSUMER_GROUP, f"partition-{stream.split(':')[1]}", {stream: ">"}, count=1000
+        )
+        return stream, (response[0][1] if response else [])
+
+    async def expected_state(self, user_id: int):
+        async with self.pool.acquire() as conn:
+            row = await conn.fetchrow(
+                "SELECT window_ids FROM user_taste_state WHERE user_id = $1", user_id
+            )
+            membership = await load_membership(conn, user_id, list(row["window_ids"]) if row else [])
+            ids = membership.favorites | membership.dislikes | set(membership.window)
+            vectors = await worker_module.fetch_vectors(conn, ids)
+        return membership, recompute(membership, vectors, DIM)
+
+    async def stored_centroid(self, user_id: int):
+        raw = await self.redis.get(redis_key(user_id))
+        return None if raw is None else np.frombuffer(raw, dtype="<f4")
+
+    async def close(self):
+        async with self.pool.acquire() as conn:
+            await conn.execute("DELETE FROM users WHERE id = ANY($1)", self.users)
+            await conn.execute("DELETE FROM movies WHERE id = ANY($1)", self.movies)
+        await self.redis.flushdb()
+        await self.redis.aclose()
+        await self.pool.close()
+
+
+def run(test):
+    """Run an async test body with a fresh environment."""
+
+    async def wrapper():
+        try:
+            pool = await asyncpg.create_pool(
+                get_settings().database_url, init=register_vector, max_size=20, timeout=3
+            )
+            redis = Redis.from_url(redis_test_url())
+            await redis.ping()
+        except (OSError, asyncpg.PostgresError, Exception) as exc:  # noqa: BLE001
+            pytest.skip(f"services not running: {exc}")
+        await redis.flushdb()
+        env = Env(pool, redis)
+        try:
+            await env.worker().setup()
+            await test(env)
+        finally:
+            await env.close()
+
+    asyncio.run(wrapper())
+
+
+@pytest.fixture(autouse=True)
+def fast_retries(monkeypatch):
+    monkeypatch.setattr(worker_module, "RETRY_DELAY_SECONDS", 0)
+
+
+def assert_matches(env_state, expected, centroid):
+    np.testing.assert_allclose(env_state.pos_sum, expected.pos_sum, atol=1e-9)
+    assert env_state.pos_weight == expected.pos_weight
+    np.testing.assert_allclose(env_state.neg_sum, expected.neg_sum, atol=1e-9)
+    assert env_state.neg_weight == expected.neg_weight
+    want = expected.centroid()
+    if want is None:
+        assert centroid is None
+    else:
+        np.testing.assert_allclose(centroid, want, atol=1e-6)
+
+
+async def current_state(env, user_id):
+    async with env.pool.acquire() as conn, conn.transaction():
+        state, window, last_id = await worker_module.load_state(conn, user_id, DIM)
+    return state, window, last_id
+
+
+def test_events_update_tables_state_and_redis():
+    async def body(env):
+        user = await env.new_user()
+        a, b, c = await env.embedded_movies(3)
+        for event, movie in [
+            (EventType.FAVORITE_ON, a),
+            (EventType.WATCHED, b),
+            (EventType.DISLIKE_ON, c),
+            (EventType.WATCHED, a),
+        ]:
+            await publish(env.redis, user, movie, event, PARTITIONS)
+
+        stream, entries = await env.read_batch(user)
+        assert await env.worker().handle_batch(stream, entries) is False
+
+        membership, expected = await env.expected_state(user)
+        assert membership.favorites == {a}
+        assert membership.dislikes == {c}
+        assert membership.window == [a, b]
+        state, _, last_id = await current_state(env, user)
+        assert last_id == entries[-1][0].decode()
+        assert_matches(state, expected, await env.stored_centroid(user))
+        async with env.pool.acquire() as conn:
+            assert await conn.fetchval("SELECT count(*) FROM watch_events WHERE user_id=$1", user) == 2
+        pending = await env.redis.xpending(stream, CONSUMER_GROUP)
+        assert pending["pending"] == 0
+
+    run(body)
+
+
+def test_redelivered_events_are_not_counted_twice():
+    async def body(env):
+        user = await env.new_user()
+        (a,) = await env.embedded_movies(1)
+        await publish(env.redis, user, a, EventType.FAVORITE_ON, PARTITIONS)
+        await publish(env.redis, user, a, EventType.WATCHED, PARTITIONS)
+        stream, entries = await env.read_batch(user)
+
+        worker = env.worker()
+        await worker.handle_batch(stream, entries)
+        first, _, _ = await current_state(env, user)
+        await worker.handle_batch(stream, entries)  # same entries delivered again
+        second, _, _ = await current_state(env, user)
+
+        assert second.pos_weight == first.pos_weight == 2.0
+        np.testing.assert_array_equal(second.pos_sum, first.pos_sum)
+        async with env.pool.acquire() as conn:
+            assert await conn.fetchval("SELECT count(*) FROM watch_events WHERE user_id=$1", user) == 1
+
+    run(body)
+
+
+def test_order_within_a_user_is_kept():
+    async def body(env):
+        user = await env.new_user()
+        a, b = await env.embedded_movies(2)
+        await publish(env.redis, user, a, EventType.FAVORITE_ON, PARTITIONS)
+        await publish(env.redis, user, b, EventType.DISLIKE_ON, PARTITIONS)
+        await publish(env.redis, user, a, EventType.FAVORITE_OFF, PARTITIONS)
+        await publish(env.redis, user, b, EventType.FAVORITE_ON, PARTITIONS)  # replaces the dislike
+        stream, entries = await env.read_batch(user)
+        await env.worker().handle_batch(stream, entries)
+
+        membership, expected = await env.expected_state(user)
+        assert membership.favorites == {b}
+        assert membership.dislikes == set()
+        state, _, _ = await current_state(env, user)
+        assert_matches(state, expected, await env.stored_centroid(user))
+
+    run(body)
+
+
+def test_removing_the_last_favorite_clears_the_redis_vector():
+    async def body(env):
+        user = await env.new_user()
+        a, b = await env.embedded_movies(2)
+        worker = env.worker()
+        await publish(env.redis, user, a, EventType.FAVORITE_ON, PARTITIONS)
+        await publish(env.redis, user, b, EventType.DISLIKE_ON, PARTITIONS)
+        await worker.handle_batch(*await env.read_batch(user))
+        assert await env.stored_centroid(user) is not None
+
+        await publish(env.redis, user, a, EventType.FAVORITE_OFF, PARTITIONS)
+        await worker.handle_batch(*await env.read_batch(user))
+        # Only a dislike is left: no positive anchors, so nothing to recommend from.
+        assert await env.stored_centroid(user) is None
+
+    run(body)
+
+
+def test_many_users_in_one_batch_are_processed_concurrently_and_correctly():
+    async def body(env):
+        movies = await env.embedded_movies(10)
+        users = [await env.new_user() for _ in range(40)]
+        rng = np.random.default_rng(7)
+        kinds = list(EventType)
+        for _ in range(400):
+            user = int(rng.choice(users))
+            await publish(
+                env.redis, user, int(rng.choice(movies)), kinds[rng.integers(len(kinds))], PARTITIONS
+            )
+
+        worker = env.worker()
+        for p in range(PARTITIONS):
+            stream = f"events:{p}"
+            response = await env.redis.xreadgroup(
+                CONSUMER_GROUP, f"partition-{p}", {stream: ">"}, count=1000
+            )
+            if response:
+                assert await worker.handle_batch(stream, response[0][1]) is False
+        assert worker.processed == 400
+
+        for user in users:
+            _, expected = await env.expected_state(user)
+            state, _, _ = await current_state(env, user)
+            assert_matches(state, expected, await env.stored_centroid(user))
+
+    run(body)
+
+
+def test_a_failing_event_is_retried_then_dead_lettered_and_later_events_still_apply():
+    async def body(env):
+        user = await env.new_user()
+        (a,) = await env.embedded_movies(1)
+        await publish(env.redis, user, 999_999_999, EventType.FAVORITE_ON, PARTITIONS)  # no such movie
+        await publish(env.redis, user, a, EventType.FAVORITE_ON, PARTITIONS)
+        stream = stream_for(user, PARTITIONS)
+        consumer = f"partition-{stream.split(':')[1]}"
+
+        worker = env.worker()
+        _, entries = await env.read_batch(user)
+        for _ in range(MAX_ATTEMPTS):
+            assert await worker.handle_batch(stream, entries) is True
+            response = await env.redis.xreadgroup(CONSUMER_GROUP, consumer, {stream: "0"})
+            entries = response[0][1]
+
+        assert await env.redis.xlen(DEAD_LETTER_STREAM) == 1
+        assert len(entries) == 1  # only the good event is left pending
+        assert await worker.handle_batch(stream, entries) is False
+
+        membership, _ = await env.expected_state(user)
+        assert membership.favorites == {a}
+
+    run(body)
+
+
+def test_malformed_entries_go_to_the_dead_letter_stream():
+    async def body(env):
+        user = await env.new_user()
+        stream = stream_for(user, PARTITIONS)
+        await env.redis.xadd(stream, {"user_id": user, "type": "teleported"})
+        _, entries = await env.read_batch(user)
+        assert await env.worker().handle_batch(stream, entries) is False
+        assert await env.redis.xlen(DEAD_LETTER_STREAM) == 1
+        assert (await env.redis.xpending(stream, CONSUMER_GROUP))["pending"] == 0
+
+    run(body)
+
+
+def test_worker_loop_consumes_published_events():
+    async def body(env):
+        user = await env.new_user()
+        a, b = await env.embedded_movies(2)
+        worker = env.worker(block_ms=50)
+        stop = asyncio.Event()
+        task = asyncio.create_task(worker.run(stop))
+
+        await publish(env.redis, user, a, EventType.FAVORITE_ON, PARTITIONS)
+        await publish(env.redis, user, b, EventType.WATCHED, PARTITIONS)
+        for _ in range(100):
+            if worker.processed == 2:
+                break
+            await asyncio.sleep(0.05)
+        stop.set()
+        await asyncio.wait_for(task, timeout=5)
+
+        assert worker.processed == 2
+        _, expected = await env.expected_state(user)
+        np.testing.assert_allclose(await env.stored_centroid(user), expected.centroid(), atol=1e-6)
+
+    run(body)
+
+
+def test_rebuild_counts_a_movie_that_got_its_vector_later():
+    async def body(env):
+        user = await env.new_user()
+        (a,) = await env.embedded_movies(1)
+        late = await env.movie_without_vector()
+        await publish(env.redis, user, a, EventType.FAVORITE_ON, PARTITIONS)
+        await publish(env.redis, user, late, EventType.FAVORITE_ON, PARTITIONS)
+        await env.worker().handle_batch(*await env.read_batch(user))
+        before, _, _ = await current_state(env, user)
+        assert before.pos_weight == 2.0  # the movie without a vector did not count
+
+        async with env.pool.acquire() as conn:
+            await conn.execute(
+                "UPDATE movies SET embedding = (SELECT embedding FROM movies WHERE id = $1) WHERE id = $2",
+                a,
+                late,
+            )
+            assert user in await users_referencing(conn, [late])
+        await rebuild_users(env.pool, env.redis, [user], DIM)
+
+        after, _, _ = await current_state(env, user)
+        assert after.pos_weight == 4.0
+        _, expected = await env.expected_state(user)
+        assert_matches(after, expected, await env.stored_centroid(user))
+
+    run(body)
