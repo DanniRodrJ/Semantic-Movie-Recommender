@@ -151,8 +151,10 @@ relee primero sus pendientes (RF-8) y los intentos ya contados siguen en Redis.
   qué usuarios y qué películas existen (`id = ANY($1)`). Un evento con un usuario o una
   película que no existe va directo a descartados (`missing_reference`) y se confirma; el
   resto de los eventos de ese usuario sigue. Si la referencia desaparece entre la consulta
-  y la escritura, Postgres responde con `ForeignKeyViolationError`, que también se trata
-  como `missing_reference` sin reintentos.
+  y la escritura, Postgres responde con `ForeignKeyViolationError`, que se reintenta como
+  cualquier fallo: en el reintento, la consulta previa encuentra la referencia faltante y
+  descarta el evento culpable. (Ajustado en T9: descartar al recibir el error podía apartar
+  al primer evento del usuario aunque el culpable fuera otro del mismo lote.)
 
 ### 4.4 Avisos agrupados (RF-27, RF-28, RF-29)
 

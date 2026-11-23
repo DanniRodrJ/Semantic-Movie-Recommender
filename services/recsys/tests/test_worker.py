@@ -278,11 +278,12 @@ def test_many_users_in_one_batch_are_processed_concurrently_and_correctly():
     run(body)
 
 
-def test_a_failing_event_is_retried_then_dead_lettered_and_later_events_still_apply():
+def test_a_failing_event_is_retried_then_dead_lettered_and_later_events_still_apply(monkeypatch):
     async def body(env):
         user = await env.new_user()
-        (a,) = await env.embedded_movies(1)
-        await publish(env.redis, user, 999_999_999, EventType.FAVORITE_ON, PARTITIONS)  # no such movie
+        a, b = await env.embedded_movies(2)
+        bad = await publish(env.redis, user, b, EventType.FAVORITE_ON, PARTITIONS)
+        fail_on(monkeypatch, {bad})
         await publish(env.redis, user, a, EventType.FAVORITE_ON, PARTITIONS)
         stream = stream_for(user, PARTITIONS)
         consumer = f"partition-{stream.split(':')[1]}"
@@ -395,12 +396,13 @@ def test_the_last_event_per_movie_is_recorded_with_the_interaction():
     run(body)
 
 
-def test_a_failed_transaction_records_no_last_event():
+def test_a_failed_transaction_records_no_last_event(monkeypatch):
     async def body(env):
         user = await env.new_user()
-        (a,) = await env.embedded_movies(1)
+        a, b = await env.embedded_movies(2)
         await publish(env.redis, user, a, EventType.FAVORITE_ON, PARTITIONS)
-        await publish(env.redis, user, 999_999_999, EventType.FAVORITE_ON, PARTITIONS)  # no such movie
+        bad = await publish(env.redis, user, b, EventType.FAVORITE_ON, PARTITIONS)
+        fail_on(monkeypatch, {bad})
         stream, entries = await env.read_batch(user)
         assert await env.worker().handle_batch(stream, entries) is True
 
@@ -624,5 +626,67 @@ def test_a_user_with_nothing_left_pending_stops_waiting(monkeypatch):
 
         await worker.drain_pending(stream)
         assert worker.waiting(stream) == {}
+
+    run(body)
+
+
+async def dead_letters(env) -> list[dict]:
+    entries = await env.redis.xrange(DEAD_LETTER_STREAM)
+    return [{k.decode(): v.decode() for k, v in fields.items()} for _, fields in entries]
+
+
+def test_every_dead_letter_records_reason_attempts_and_time(monkeypatch):
+    """Spec 002 · T8 · RF-24, RF-26."""
+
+    async def body(env):
+        user = await env.new_user()
+        (a,) = await env.embedded_movies(1)
+        stream = stream_for(user, PARTITIONS)
+        await env.redis.xadd(stream, {"user_id": user, "type": "teleported"})
+        bad = await publish(env.redis, user, a, EventType.FAVORITE_ON, PARTITIONS)
+        fail_on(monkeypatch, {bad})
+        _, entries = await env.read_batch(user)
+        worker = env.worker()
+        await worker.handle_batch(stream, entries)
+        for _ in range(MAX_ATTEMPTS - 1):
+            await worker.drain_pending(stream)
+
+        malformed, failed = await dead_letters(env)
+        assert (malformed["reason"], malformed["attempts"]) == ("malformed", "1")
+        assert (failed["reason"], failed["attempts"]) == ("failed", str(MAX_ATTEMPTS))
+        assert failed["source_id"] == bad and failed["movie_id"] == str(a)
+        assert "injected failure" in failed["error"]
+        for entry in (malformed, failed):
+            assert entry["source_stream"] == stream
+            assert entry["dead_at"].endswith("Z") and entry["dead_at"][:4] >= "2026"
+
+    run(body)
+
+
+def test_events_with_a_missing_user_or_movie_are_dead_lettered_at_once():
+    """Spec 002 · T9 · RF-25, D-24."""
+
+    async def body(env):
+        user = await env.new_user()
+        (a,) = await env.embedded_movies(1)
+        ghost_user, ghost_movie = 999_999_999, 999_999_998
+        await publish(env.redis, ghost_user, a, EventType.FAVORITE_ON, PARTITIONS)
+        await publish(env.redis, user, ghost_movie, EventType.FAVORITE_ON, PARTITIONS)
+        await publish(env.redis, user, ghost_movie, EventType.FAVORITE_OFF, PARTITIONS)  # inserts nothing
+        await publish(env.redis, user, a, EventType.FAVORITE_ON, PARTITIONS)
+
+        worker = env.worker()
+        streams = {stream_for(u, PARTITIONS) for u in (user, ghost_user)}
+        for stream in streams:
+            _, entries = await env.read_batch(int(stream.rsplit(":", 1)[1]))
+            assert await worker.handle_batch(stream, entries) is False  # nothing to retry
+
+        dead = await dead_letters(env)
+        assert len(dead) == 3
+        assert {(d["reason"], d["attempts"]) for d in dead} == {("missing_reference", "1")}
+        membership, _ = await env.expected_state(user)
+        assert membership.favorites == {a}  # the user's valid event still applied
+        for stream in streams:
+            assert await pending_count(env, stream) == 0
 
     run(body)

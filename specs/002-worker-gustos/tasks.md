@@ -1,6 +1,6 @@
 # Tareas: Spec 002, worker de gustos
 
-Estado: EN CURSO · 7/20 · deriva de `spec.md` y `plan.md` de esta carpeta.
+Estado: EN CURSO · 10/20 · deriva de `spec.md` y `plan.md` de esta carpeta.
 
 Orden: esquema → reintentos → descartes → avisos → reproceso → reconstrucción y tests de
 lo ya implementado → servicio y medición → cierre. Dentro de cada tarea, el test va antes
@@ -97,23 +97,38 @@ Comandos: desde `services/recsys/`, `uv run pytest` y `uvx ruff check src tests`
 
 ## Bloque C: descartes
 
-- [ ] **T8: Formato del descartado (`dead_letters.py`)**
+- [x] **T8: Formato del descartado (`dead_letters.py`)**
   Campos `reason`, `error` (500 caracteres, pasado por `redact`), `attempts` y `dead_at`
   (plan §3.3) en los tres caminos: mal formado, referencia inexistente y agotado.
   RF: RF-24, RF-26, RNF-4.
   Hecho cuando: tests comprueban los campos en los tres caminos y que un error con un token
   de Telegram de ejemplo queda tapado.
+  Evidencia (2026-11-22): `src/recsys/dead_letters.py` y `tests/test_dead_letters.py`
+  (3 tests, en rojo antes del módulo); `test_every_dead_letter_records_reason_attempts_and_time`
+  en `tests/test_worker.py` cubre mal formado y agotado, y el test de T9 cubre referencia
+  inexistente. `redact` (en `logs.py`) suma un patrón para la contraseña de las URLs de
+  conexión (`postgres://usuario:***@…`), que antes no tapaba; el texto se tapa antes de
+  recortarlo, así que no queda ni un trozo de secreto.
 
-- [ ] **T9: Referencias inexistentes sin reintentos**
+- [x] **T9: Referencias inexistentes sin reintentos**
   Consulta por lote de usuarios y películas existentes antes de la transacción;
   `ForeignKeyViolationError` también cuenta como `missing_reference`.
   RF: RF-25.
   Hecho cuando: tests con usuario inexistente, película inexistente y un `favorite_off` de
   película inexistente: cada uno va a descartados al primer intento con `missing_reference`,
   y los demás eventos de ese usuario se aplican.
+  Evidencia (2026-11-22): `test_events_with_a_missing_user_or_movie_are_dead_lettered_at_once`
+  (en rojo antes del código). Dos tests que usaban una película inexistente para provocar
+  fallos pasan a provocarlos con `fail_on`, porque ahora esa película se descarta de una vez.
+  Cambio respecto del plan §4.3: un `ForeignKeyViolationError` (la referencia desaparece
+  entre la consulta y la escritura) no se descarta de inmediato, se reintenta como
+  cualquier fallo. En el reintento, la consulta previa encuentra la referencia faltante y
+  descarta el evento correcto. Descartar al recibir el error podía apartar al primer
+  evento del usuario aunque el culpable fuera otro del mismo lote.
 
-- [ ] **T10: Verificación del bloque C**
+- [x] **T10: Verificación del bloque C**
   Hecho cuando: suite y ruff en verde.
+  Evidencia (2026-11-22): 124 passed; ruff sin errores.
 
 ## Bloque D: avisos
 

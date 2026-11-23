@@ -17,6 +17,8 @@ _SECRETS = [
     (re.compile(r"(/bot)[^/\s?]+"), r"\1***"),
     # Query-string credentials: ?api_key=..., &key=..., &token=...
     (re.compile(r"(?i)([?&](?:api_key|key|token|access_token)=)[^&\s'\"]+"), r"\1***"),
+    # Passwords in connection URLs: postgres://user:password@host (spec 002 · RNF-4)
+    (re.compile(r"(://[^:/@\s]+:)[^@\s]+@"), r"\1***@"),
 ]
 
 

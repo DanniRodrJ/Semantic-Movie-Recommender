@@ -41,6 +41,7 @@ from redis.asyncio import Redis
 from redis.exceptions import ResponseError
 
 from recsys.config import get_settings
+from recsys.dead_letters import FAILED, MALFORMED, MISSING_REFERENCE, dead_letter_entry
 from recsys.events import (
     CONSUMER_GROUP,
     DEAD_LETTER_STREAM,
@@ -288,7 +289,7 @@ class TasteWorker:
             try:
                 event = parse_event(raw_id, fields)
             except (KeyError, ValueError) as exc:
-                await self._dead_letter(stream, raw_id, fields, f"malformed: {exc}")
+                await self._dead_letter(stream, raw_id, fields, MALFORMED, repr(exc), 1)
                 to_ack.append(raw_id)
                 continue
             by_user[event.user_id].append(event)
@@ -298,6 +299,7 @@ class TasteWorker:
             for user_id, events in by_user.items()
             if user_id not in waiting or (retrying and waiting[user_id] <= now)
         }
+        await self._set_aside_missing_references(stream, runnable, to_ack)
         results = await asyncio.gather(
             *(self._process_user(uid, events) for uid, events in runnable.items()),
             return_exceptions=True,
@@ -318,10 +320,7 @@ class TasteWorker:
             if attempts >= MAX_ATTEMPTS:
                 log.error("user %s: event %s dead-lettered: %s", user_id, head.stream_id, result)
                 await self._dead_letter(
-                    stream,
-                    head.stream_id,
-                    {"user_id": head.user_id, "movie_id": head.movie_id, "type": head.type.value},
-                    repr(result),
+                    stream, head.stream_id, event_fields(head), FAILED, repr(result), attempts
                 )
                 to_ack.append(head.stream_id)
                 await self._attempts.clear(stream, [head.stream_id])
@@ -341,10 +340,62 @@ class TasteWorker:
         # have committed and then failed before reaching Redis.
         await publish_centroid(self._redis, user_id, state)
 
-    async def _dead_letter(self, stream: str, entry_id, fields, error: str) -> None:
-        payload = {k if isinstance(k, str) else k.decode(): v for k, v in (fields or {}).items()}
-        payload.update({"source_stream": stream, "source_id": str(entry_id), "error": error[:500]})
-        await self._redis.xadd(DEAD_LETTER_STREAM, payload)
+    async def _set_aside_missing_references(
+        self, stream: str, runnable: dict[int, list[Event]], to_ack: list[str]
+    ) -> None:
+        """Dead-letter at once the events whose user or movie does not exist (RF-25).
+
+        Checked before the transaction because removing a favorite or a dislike inserts
+        nothing, so a missing movie would never raise a foreign key error. Modifies
+        ``runnable`` in place; a user left without events is no longer waiting.
+        """
+        events = [e for evs in runnable.values() for e in evs]
+        if not events:
+            return
+        async with self._pool.acquire() as conn:
+            users = await conn.fetch(
+                "SELECT id FROM users WHERE id = ANY($1)", list({e.user_id for e in events})
+            )
+            movies = await conn.fetch(
+                "SELECT id FROM movies WHERE id = ANY($1)", list({e.movie_id for e in events})
+            )
+        known_users = {r["id"] for r in users}
+        known_movies = {r["id"] for r in movies}
+        for user_id in list(runnable):
+            keep = []
+            for event in runnable[user_id]:
+                if event.user_id in known_users and event.movie_id in known_movies:
+                    keep.append(event)
+                    continue
+                missing = "user" if event.user_id not in known_users else "movie"
+                log.error("user %s: event %s refers to a missing %s", user_id, event.stream_id, missing)
+                await self._dead_letter(
+                    stream,
+                    event.stream_id,
+                    event_fields(event),
+                    MISSING_REFERENCE,
+                    f"{missing} does not exist",
+                    1,
+                )
+                await self._attempts.clear(stream, [event.stream_id])
+                to_ack.append(event.stream_id)
+            if keep:
+                runnable[user_id] = keep
+            else:
+                del runnable[user_id]
+                self._waiting[stream].pop(user_id, None)
+
+    async def _dead_letter(
+        self, stream: str, entry_id, fields, reason: str, error: str, attempts: int
+    ) -> None:
+        entry = dead_letter_entry(
+            fields, stream=stream, entry_id=entry_id, reason=reason, error=error, attempts=attempts
+        )
+        await self._redis.xadd(DEAD_LETTER_STREAM, entry)
+
+
+def event_fields(event: Event) -> dict:
+    return {"user_id": event.user_id, "movie_id": event.movie_id, "type": event.type.value}
 
 
 def user_of(fields) -> int | None:
