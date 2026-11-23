@@ -10,10 +10,14 @@ For every batch read from a partition stream:
 4. entries are acknowledged only after their transaction committed.
 
 Delivery is at least once. Each user's state stores the last stream id applied,
-so a redelivered event is skipped instead of counted twice. While a partition has
-failed entries, only its pending entries are retried, so a user's later events
-can never be applied before an earlier one. An entry that keeps failing goes to
-the dead-letter stream after ``MAX_ATTEMPTS``.
+so a redelivered event is skipped instead of counted twice.
+
+When a user's transaction fails, only that user is set aside until a growing delay
+passes (``recsys.retry``); the partition keeps reading and applying other users. New
+events of a user set aside stay pending behind the failed one, and are retried
+together and in order once the user is due, so a later event can never be applied
+before an earlier one. An entry that keeps failing goes to the dead-letter stream
+after ``MAX_ATTEMPTS``, counted in Redis so a restart does not reset it.
 
     uv run python -m recsys.worker                 # all partitions
     uv run python -m recsys.worker --partitions 0-3
@@ -26,7 +30,9 @@ import argparse
 import asyncio
 import logging
 import signal
+import time
 from collections import defaultdict
+from collections.abc import Callable
 
 import asyncpg
 import numpy as np
@@ -43,13 +49,13 @@ from recsys.events import (
     parse_event,
 )
 from recsys.logs import configure_logging
+from recsys.retry import AttemptLog, backoff_delay
 from recsys.rocchio import EventType, Membership, TasteState, recompute
 from recsys.taste_store import load_state, publish_centroid, save_state
 
 log = logging.getLogger("recsys.worker")
 
 MAX_ATTEMPTS = 5
-RETRY_DELAY_SECONDS = 1.0
 
 
 def to_vector(embedding) -> np.ndarray:
@@ -184,6 +190,7 @@ class TasteWorker:
         total_partitions: int,
         batch_size: int = 200,
         block_ms: int = 2000,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._pool = pool
         self._redis = redis
@@ -192,7 +199,11 @@ class TasteWorker:
         self._total = total_partitions
         self._batch = batch_size
         self._block_ms = block_ms
-        self._attempts: dict[str, int] = defaultdict(int)
+        self._clock = clock
+        self._attempts = AttemptLog(redis)
+        # stream -> user -> monotonic time when the user may be retried. In memory only:
+        # after a restart every pending entry is retried first anyway (RF-8).
+        self._waiting: dict[str, dict[int, float]] = defaultdict(dict)
         self.processed = 0
 
     async def setup(self) -> None:
@@ -211,33 +222,66 @@ class TasteWorker:
 
     async def _consume(self, partition: int, stop: asyncio.Event) -> None:
         stream = f"events:{partition}"
-        # One fixed consumer name per partition: after a restart it gets its own
-        # pending entries back, which are read first ("0") before new ones (">").
-        consumer = f"partition-{partition}"
-        cursor = "0"
+        waiting = self._waiting[stream]
+        await self.drain_pending(stream)  # entries left pending by a previous run first
         while not stop.is_set():
+            block_ms = self._block_ms
+            if waiting:
+                due_in = min(waiting.values()) - self._clock()
+                if due_in <= 0:
+                    await self.drain_pending(stream)
+                    continue
+                # A deadline for the read, not a pause: new entries still arrive at once.
+                block_ms = max(1, min(block_ms, int(due_in * 1000)))
             response = await self._redis.xreadgroup(
                 CONSUMER_GROUP,
-                consumer,
-                {stream: cursor},
+                consumer_for(stream),
+                {stream: ">"},
                 count=self._batch,
-                block=None if cursor == "0" else self._block_ms,
+                block=block_ms,
             )
             entries = response[0][1] if response else []
-            if cursor == "0" and not entries:
-                cursor = ">"  # nothing pending, switch to new entries
-                continue
-            if not entries:
-                continue
-            failed = await self.handle_batch(stream, entries)
-            if failed:
-                cursor = "0"
-                await asyncio.sleep(RETRY_DELAY_SECONDS)
-            elif cursor == "0":
-                continue  # keep draining pending entries
+            if entries:
+                await self.handle_batch(stream, entries)
 
-    async def handle_batch(self, stream: str, entries) -> bool:
-        """Process one batch. Returns True when some entries must be retried."""
+    async def drain_pending(self, stream: str) -> None:
+        """Retry this partition's pending entries whose user is due, oldest first.
+
+        Reads the pending list page by page. Users still waiting are skipped, and their
+        entries stay pending.
+        """
+        waiting = self._waiting[stream]
+        due = {user for user, at in waiting.items() if at <= self._clock()}
+        cursor = "0"
+        while True:
+            response = await self._redis.xreadgroup(
+                CONSUMER_GROUP, consumer_for(stream), {stream: cursor}, count=self._batch
+            )
+            entries = response[0][1] if response else []
+            if not entries:
+                break
+            due -= {user_of(fields) for _, fields in entries}
+            await self.handle_batch(stream, entries, retrying=True)
+            last = entries[-1][0]
+            cursor = last.decode() if isinstance(last, bytes) else last
+        # A due user with nothing pending (its last entry was dead-lettered) is done;
+        # left in ``waiting`` it would make the loop re-read the pending list forever.
+        for user in due:
+            waiting.pop(user, None)
+
+    def waiting(self, stream: str) -> dict[int, float]:
+        """Users of ``stream`` set aside after a failure, with the time they are due."""
+        return dict(self._waiting[stream])
+
+    async def handle_batch(self, stream: str, entries, retrying: bool = False) -> bool:
+        """Process one batch. Returns True when some user failed and must be retried.
+
+        ``retrying`` is set when the batch comes from the pending list. New entries
+        (``retrying`` False) of a user that is waiting are never applied: the user's
+        earlier failed entry has to go first.
+        """
+        waiting = self._waiting[stream]
+        now = self._clock()
         by_user: dict[int, list[Event]] = defaultdict(list)
         to_ack: list[str] = []
         for raw_id, fields in entries:
@@ -249,37 +293,42 @@ class TasteWorker:
                 continue
             by_user[event.user_id].append(event)
 
+        runnable = {
+            user_id: events
+            for user_id, events in by_user.items()
+            if user_id not in waiting or (retrying and waiting[user_id] <= now)
+        }
         results = await asyncio.gather(
-            *(self._process_user(uid, events) for uid, events in by_user.items()),
+            *(self._process_user(uid, events) for uid, events in runnable.items()),
             return_exceptions=True,
         )
 
         failed = False
-        for (user_id, events), result in zip(by_user.items(), results, strict=True):
+        for (user_id, events), result in zip(runnable.items(), results, strict=True):
             ids = [e.stream_id for e in events]
             if not isinstance(result, BaseException):
                 to_ack.extend(ids)
-                for i in ids:
-                    self._attempts.pop(i, None)
+                if waiting.pop(user_id, None) is not None or retrying:
+                    await self._attempts.clear(stream, ids)
                 self.processed += len(ids)
                 continue
-            first = ids[0]
-            self._attempts[first] += 1
-            if self._attempts[first] >= MAX_ATTEMPTS:
-                log.error("user %s: event %s dead-lettered: %s", user_id, first, result)
-                head = events[0]
+            failed = True
+            head = events[0]
+            attempts = await self._attempts.record_failure(stream, head.stream_id)
+            if attempts >= MAX_ATTEMPTS:
+                log.error("user %s: event %s dead-lettered: %s", user_id, head.stream_id, result)
                 await self._dead_letter(
                     stream,
-                    first,
+                    head.stream_id,
                     {"user_id": head.user_id, "movie_id": head.movie_id, "type": head.type.value},
                     repr(result),
                 )
-                self._attempts.pop(first, None)
-                to_ack.append(first)
-                # The user's later events were not applied; retry them without the poison one.
+                to_ack.append(head.stream_id)
+                await self._attempts.clear(stream, [head.stream_id])
+                waiting[user_id] = now  # retry the user's later events right away
             else:
-                log.warning("user %s: attempt %d failed: %s", user_id, self._attempts[first], result)
-            failed = True
+                waiting[user_id] = now + backoff_delay(attempts)
+                log.warning("user %s: attempt %d failed: %s", user_id, attempts, result)
 
         if to_ack:
             await self._redis.xack(stream, CONSUMER_GROUP, *to_ack)
@@ -296,6 +345,22 @@ class TasteWorker:
         payload = {k if isinstance(k, str) else k.decode(): v for k, v in (fields or {}).items()}
         payload.update({"source_stream": stream, "source_id": str(entry_id), "error": error[:500]})
         await self._redis.xadd(DEAD_LETTER_STREAM, payload)
+
+
+def user_of(fields) -> int | None:
+    """User id of a raw entry, or None when it is malformed."""
+    for key, value in (fields or {}).items():
+        if (key.decode() if isinstance(key, bytes) else key) == "user_id":
+            try:
+                return int(value)
+            except ValueError:
+                return None
+    return None
+
+
+def consumer_for(stream: str) -> str:
+    """One fixed consumer per partition: after a restart it gets its own pending back."""
+    return f"partition-{stream.rsplit(':', 1)[-1]}"
 
 
 def parse_partitions(spec: str | None, total: int) -> list[int]:

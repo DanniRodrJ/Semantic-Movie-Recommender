@@ -1,6 +1,6 @@
 # Tareas: Spec 002, worker de gustos
 
-Estado: EN CURSO · 3/20 · deriva de `spec.md` y `plan.md` de esta carpeta.
+Estado: EN CURSO · 7/20 · deriva de `spec.md` y `plan.md` de esta carpeta.
 
 Orden: esquema → reintentos → descartes → avisos → reproceso → reconstrucción y tests de
 lo ya implementado → servicio y medición → cierre. Dentro de cada tarea, el test va antes
@@ -44,14 +44,16 @@ Comandos: desde `services/recsys/`, `uv run pytest` y `uvx ruff check src tests`
 
 ## Bloque B: reintentos por usuario
 
-- [ ] **T4: Espera creciente e intentos persistentes (`retry.py`)**
+- [x] **T4: Espera creciente e intentos persistentes (`retry.py`)**
   Función de espera (base 0.5 s, se duplica, tope 30 s, variación aleatoria inyectable) y
   registro de intentos en `worker:attempts:{partición}` (`HINCRBY`, borrar al confirmar).
   RF: RF-20, RF-23, RNF-2.
   Hecho cuando: tests de unidades muestran que la espera crece, respeta el tope y varía; un
   test de integración cuenta 2 intentos, crea otro objeto de registro y lee 2.
+  Evidencia (2026-11-22): `src/recsys/retry.py` (`backoff_delay`, `AttemptLog`) y
+  `tests/test_retry.py`, 4 tests, en rojo antes del módulo y en verde después.
 
-- [ ] **T5: Apartar solo al usuario que falló**
+- [x] **T5: Apartar solo al usuario que falló**
   `TasteWorker` deja de frenar la partición: aparta al usuario hasta `reintentar_en`, sigue
   leyendo eventos nuevos, deja pendientes los del usuario apartado y relee pendientes
   paginando cuando vence el plazo. Se quita `RETRY_DELAY_SECONDS` y el `asyncio.sleep`.
@@ -62,15 +64,36 @@ Comandos: desde `services/recsys/`, `uv run pytest` y `uvx ruff check src tests`
   se aplican; (d) los intentos siguen contando tras recrear el worker. El test actual
   `test_a_failing_event_is_retried_then_dead_lettered_and_later_events_still_apply` sigue
   en verde.
+  Evidencia (2026-11-22): tests nuevos en `tests/test_worker.py`:
+  (a) `test_a_failing_user_does_not_hold_back_others_in_its_partition` y
+  `test_the_running_loop_keeps_serving_other_users_while_one_waits` (el bucle completo, con
+  un usuario apartado 60 s);
+  (b) `test_later_events_of_a_failing_user_wait_behind_it_and_keep_their_order`;
+  (d) `test_attempts_keep_counting_after_the_worker_restarts`. Además,
+  `test_a_user_with_nothing_left_pending_stops_waiting`: al repasar el código se vio que
+  un usuario cuyo único evento se descartaba quedaba como «reintentar ya» sin pendientes,
+  y el bucle releería los pendientes sin fin; el test falló y se corrigió.
+  El test existente sigue en verde con un cambio: sus relecturas de pendientes pasan
+  `retrying=True`, porque ahora una relectura es un reintento explícito. El fallo
+  provocado es por evento, no por usuario, para que un evento posterior aplicado solo
+  pudiera tener éxito y delatar un desorden.
+  Verificado rompiendo el código a propósito (sobre una copia, restaurada después):
+  aplicar a los usuarios apartados hace fallar (b); frenar la partición con una espera
+  hace fallar el test del bucle; contar los intentos en memoria hace fallar (d).
 
-- [ ] **T6: Pendientes primero al arrancar**
+- [x] **T6: Pendientes primero al arrancar**
   RF: RF-8.
   Hecho cuando: un test deja eventos entregados sin confirmar, publica eventos nuevos,
   arranca un worker nuevo y comprueba que los pendientes se aplicaron antes.
+  Evidencia (2026-11-22): `test_pending_events_are_applied_before_new_ones_after_a_restart`.
+  Comportamiento ya implementado: se verificó quitando la lectura de pendientes al
+  arrancar, y el test falló.
 
-- [ ] **T7: Verificación del bloque B**
+- [x] **T7: Verificación del bloque B**
   Hecho cuando: suite y ruff en verde, y
   `grep -n "asyncio.sleep" src/recsys/worker.py src/recsys/retry.py` no devuelve nada.
+  Evidencia (2026-11-22): 119 passed; ruff sin errores; el grep no devuelve nada y
+  `RETRY_DELAY_SECONDS` ya no existe.
 
 ## Bloque C: descartes
 

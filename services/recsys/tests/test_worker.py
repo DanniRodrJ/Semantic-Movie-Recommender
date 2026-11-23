@@ -6,6 +6,7 @@ end, so they never touch real data. Skipped when the services are not running.
 
 import asyncio
 import uuid
+from collections import defaultdict
 
 import asyncpg
 import numpy as np
@@ -16,6 +17,7 @@ from redis.asyncio import Redis
 from recsys import worker as worker_module
 from recsys.config import get_settings
 from recsys.events import CONSUMER_GROUP, DEAD_LETTER_STREAM, publish, stream_for
+from recsys.retry import MAX_DELAY
 from recsys.rocchio import EventType, recompute
 from recsys.taste_store import redis_key
 from recsys.worker import (
@@ -135,7 +137,7 @@ def run(test):
 
 @pytest.fixture(autouse=True)
 def fast_retries(monkeypatch):
-    monkeypatch.setattr(worker_module, "RETRY_DELAY_SECONDS", 0)
+    monkeypatch.setattr(worker_module, "backoff_delay", lambda attempt: 0.0)
 
 
 def assert_matches(env_state, expected, centroid):
@@ -288,13 +290,13 @@ def test_a_failing_event_is_retried_then_dead_lettered_and_later_events_still_ap
         worker = env.worker()
         _, entries = await env.read_batch(user)
         for _ in range(MAX_ATTEMPTS):
-            assert await worker.handle_batch(stream, entries) is True
+            assert await worker.handle_batch(stream, entries, retrying=True) is True
             response = await env.redis.xreadgroup(CONSUMER_GROUP, consumer, {stream: "0"})
             entries = response[0][1]
 
         assert await env.redis.xlen(DEAD_LETTER_STREAM) == 1
         assert len(entries) == 1  # only the good event is left pending
-        assert await worker.handle_batch(stream, entries) is False
+        assert await worker.handle_batch(stream, entries, retrying=True) is False
 
         membership, _ = await env.expected_state(user)
         assert membership.favorites == {a}
@@ -403,5 +405,224 @@ def test_a_failed_transaction_records_no_last_event():
         assert await env.worker().handle_batch(stream, entries) is True
 
         assert await last_events(env, user) == {}
+
+    run(body)
+
+
+class Clock:
+    """Monotonic clock the test moves by hand, so no test waits for a real delay."""
+
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+def fail_on(monkeypatch, entry_ids: set[str]) -> set[str]:
+    """Fail every transaction that includes one of ``entry_ids``, until the set is emptied.
+
+    The failure belongs to the event, not to the user: a later event of the same user
+    applied on its own would succeed, which is what an ordering bug would do.
+    """
+    real = worker_module.apply_user_events
+
+    async def apply(conn, user_id, events, dim):
+        if any(e.stream_id in entry_ids for e in events):
+            raise RuntimeError("injected failure")
+        return await real(conn, user_id, events, dim)
+
+    monkeypatch.setattr(worker_module, "apply_user_events", apply)
+    return entry_ids
+
+
+async def users_in_one_partition(env, n: int) -> list[int]:
+    by_partition: dict[int, list[int]] = defaultdict(list)
+    while True:
+        user = await env.new_user()
+        same = by_partition[user % PARTITIONS]
+        same.append(user)
+        if len(same) == n:
+            return same
+
+
+async def pending_count(env, stream: str) -> int:
+    return (await env.redis.xpending(stream, CONSUMER_GROUP))["pending"]
+
+
+def test_a_failing_user_does_not_hold_back_others_in_its_partition(monkeypatch):
+    """Spec 002 · T5 · RF-21."""
+
+    async def body(env):
+        x, y = await users_in_one_partition(env, 2)
+        a, b = await env.embedded_movies(2)
+        worker = env.worker(clock=Clock())
+
+        bad = await publish(env.redis, x, a, EventType.FAVORITE_ON, PARTITIONS)
+        fail_on(monkeypatch, {bad})
+        await publish(env.redis, y, a, EventType.FAVORITE_ON, PARTITIONS)
+        stream, entries = await env.read_batch(y)
+        assert await worker.handle_batch(stream, entries) is True
+
+        await publish(env.redis, y, b, EventType.FAVORITE_ON, PARTITIONS)
+        stream, entries = await env.read_batch(y)
+        assert await worker.handle_batch(stream, entries) is False
+
+        membership, _ = await env.expected_state(y)
+        assert membership.favorites == {a, b}
+        assert await pending_count(env, stream) == 1  # only x's event waits
+
+    run(body)
+
+
+def test_later_events_of_a_failing_user_wait_behind_it_and_keep_their_order(monkeypatch):
+    """Spec 002 · T5 · RF-2, RF-20."""
+
+    async def body(env):
+        user = await env.new_user()
+        (a,) = await env.embedded_movies(1)
+        clock = Clock()
+        worker = env.worker(clock=clock)
+        monkeypatch.setattr(worker_module, "backoff_delay", lambda attempt: 5.0)
+
+        bad = await publish(env.redis, user, a, EventType.FAVORITE_ON, PARTITIONS)
+        failing = fail_on(monkeypatch, {bad})
+        stream, entries = await env.read_batch(user)
+        assert await worker.handle_batch(stream, entries) is True
+
+        await publish(env.redis, user, a, EventType.DISLIKE_ON, PARTITIONS)
+        stream, entries = await env.read_batch(user)
+        await worker.handle_batch(stream, entries)
+        await worker.drain_pending(stream)  # not due yet: nothing is retried
+        membership, _ = await env.expected_state(user)
+        assert (membership.favorites, membership.dislikes) == (set(), set())
+        assert await pending_count(env, stream) == 2
+
+        failing.clear()
+        clock.now += 5.0
+        await worker.drain_pending(stream)
+        membership, _ = await env.expected_state(user)
+        assert (membership.favorites, membership.dislikes) == (set(), {a})  # favorite, then dislike
+        assert await pending_count(env, stream) == 0
+
+    run(body)
+
+
+def test_attempts_keep_counting_after_the_worker_restarts(monkeypatch):
+    """Spec 002 · T5 · RF-22, RF-23."""
+
+    async def body(env):
+        user = await env.new_user()
+        (a,) = await env.embedded_movies(1)
+        clock = Clock()
+        monkeypatch.setattr(worker_module, "backoff_delay", lambda attempt: MAX_DELAY)
+
+        bad = await publish(env.redis, user, a, EventType.FAVORITE_ON, PARTITIONS)
+        fail_on(monkeypatch, {bad})
+        stream, entries = await env.read_batch(user)
+        before = env.worker(clock=clock)
+        await before.handle_batch(stream, entries)
+        clock.now += MAX_DELAY
+        await before.drain_pending(stream)  # 2 attempts
+
+        after = env.worker(clock=clock)  # a restart forgets which users were waiting
+        for _ in range(MAX_ATTEMPTS - 2):
+            await after.drain_pending(stream)
+            clock.now += MAX_DELAY
+
+        assert await env.redis.xlen(DEAD_LETTER_STREAM) == 1
+        assert await pending_count(env, stream) == 0
+
+    run(body)
+
+
+def test_the_running_loop_keeps_serving_other_users_while_one_waits(monkeypatch):
+    """Spec 002 · T5 · RF-21, end to end through the consume loop.
+
+    The waiting user's delay is far longer than the test, so other users of the same
+    partition can only be served if the loop does not stop for it.
+    """
+
+    async def body(env):
+        x, y = await users_in_one_partition(env, 2)
+        a, b = await env.embedded_movies(2)
+        monkeypatch.setattr(worker_module, "backoff_delay", lambda attempt: 60.0)
+        worker = env.worker(block_ms=50)
+        stop = asyncio.Event()
+        task = asyncio.create_task(worker.run(stop))
+        try:
+            bad = await publish(env.redis, x, a, EventType.FAVORITE_ON, PARTITIONS)
+            fail_on(monkeypatch, {bad})
+            await publish(env.redis, y, a, EventType.FAVORITE_ON, PARTITIONS)
+            await publish(env.redis, y, b, EventType.FAVORITE_ON, PARTITIONS)
+            for _ in range(60):
+                if worker.processed == 2:
+                    break
+                await asyncio.sleep(0.05)
+        finally:
+            stop.set()
+            await asyncio.wait_for(task, timeout=5)
+
+        membership, _ = await env.expected_state(y)
+        assert membership.favorites == {a, b}
+        assert await pending_count(env, stream_for(x, PARTITIONS)) == 1
+
+    run(body)
+
+
+def test_pending_events_are_applied_before_new_ones_after_a_restart(monkeypatch):
+    """Spec 002 · T6 · RF-8."""
+
+    async def body(env):
+        user = await env.new_user()
+        a, b = await env.embedded_movies(2)
+        first = await publish(env.redis, user, a, EventType.FAVORITE_ON, PARTITIONS)
+        second = await publish(env.redis, user, b, EventType.WATCHED, PARTITIONS)
+        await env.read_batch(user)  # delivered to the previous run, never acknowledged
+        third = await publish(env.redis, user, a, EventType.FAVORITE_OFF, PARTITIONS)
+
+        applied: list[str] = []
+        real = worker_module.apply_user_events
+
+        async def record(conn, user_id, events, dim):
+            applied.extend(e.stream_id for e in events)
+            return await real(conn, user_id, events, dim)
+
+        monkeypatch.setattr(worker_module, "apply_user_events", record)
+        worker = env.worker(block_ms=50)
+        stop = asyncio.Event()
+        task = asyncio.create_task(worker.run(stop))
+        try:
+            for _ in range(60):
+                if worker.processed == 3:
+                    break
+                await asyncio.sleep(0.05)
+        finally:
+            stop.set()
+            await asyncio.wait_for(task, timeout=5)
+
+        assert applied == [first, second, third]
+
+    run(body)
+
+
+def test_a_user_with_nothing_left_pending_stops_waiting(monkeypatch):
+    """Spec 002 · T5: after its only event is dead-lettered the user must not stay due,
+    or the loop would re-read the pending list forever."""
+
+    async def body(env):
+        user = await env.new_user()
+        (a,) = await env.embedded_movies(1)
+        bad = await publish(env.redis, user, a, EventType.FAVORITE_ON, PARTITIONS)
+        fail_on(monkeypatch, {bad})
+        stream, entries = await env.read_batch(user)
+        worker = env.worker()
+        await worker.handle_batch(stream, entries)
+        for _ in range(MAX_ATTEMPTS - 1):
+            await worker.drain_pending(stream)
+        assert await env.redis.xlen(DEAD_LETTER_STREAM) == 1
+
+        await worker.drain_pending(stream)
+        assert worker.waiting(stream) == {}
 
     run(body)
