@@ -2,8 +2,11 @@
 
 ## Prohibido
 
-- `git push`, salvo pedido explícito de la usuaria para ese push.
-- `git commit` sin la confirmación explícita de la usuaria para ese commit concreto.
+- **NUNCA ejecutes `git push`.** Bajo ninguna circunstancia.
+- **NUNCA ejecutes `git commit`**, ni ninguna otra acción que escriba en el repositorio:
+  `git add`, `git rm`, crear, borrar o cambiar ramas, `merge`, `rebase`, `reset`, `tag`.
+  El agente propone el mensaje y los comandos (skill `git-commit-writer`) y la usuaria los
+  ejecuta. Leer está permitido: `git status`, `git diff`, `git log`.
 - Asumir el estado del stage: revisa `git status` y pregunta qué entra.
 - Mostrar o stagear `.env`, `notes.txt` o cualquier archivo con credenciales.
 - Alterar destructivamente datos de la base local (borrados masivos, `TRUNCATE`,

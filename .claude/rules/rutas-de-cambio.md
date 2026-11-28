@@ -12,7 +12,7 @@ Todas estas condiciones se cumplen:
   actualización de dependencia sin cambio de API, corrección de un bug donde el
   comportamiento correcto ya está escrito en una spec.
 
-Registro: el commit, con `Ruta: directa` en el cuerpo.
+Registro: solo el commit, de una línea (skill `git-commit-writer`).
 
 ## 2. FTD (Fast-Track Development): un documento
 

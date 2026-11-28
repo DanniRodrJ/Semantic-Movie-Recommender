@@ -8,7 +8,8 @@ Rige para el sistema nuevo en `services/`. Cada principio dice cómo se verifica
 
 2. **Ruta antes que código.** Ningún cambio de comportamiento sin su ruta clasificada y
    aprobada (`.claude/rules/rutas-de-cambio.md`): FTD en `changes/` o spec en `specs/`.
-   Verificable: cada commit indica su ruta y referencia su documento.
+   Verificable: cada cambio de comportamiento tiene su FTD en `changes/` o su spec en
+   `specs/`.
 
 3. **La concurrencia es un requisito, no una optimización.** Toda E/S es asíncrona y
    concurrente con límites explícitos (semáforos, timeouts, tamaño de pool). Nada de

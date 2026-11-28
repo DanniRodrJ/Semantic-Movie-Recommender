@@ -53,10 +53,11 @@ Desde `services/recsys/`:
 4. **Registrar decisiones** que aparezcan en `decisions.md` como pendientes. Si bloquean,
    detenerse; si no, seguir con lo demás y presentarlas al cierre.
 5. **Cerrar**: suite y lint en verde, documento actualizado (qué funcionó, qué falló, qué
-   sigue), índice actualizado, y commit solo con confirmación explícita.
+   sigue), índice actualizado, y propuesta de commit con la skill `git-commit-writer`. El
+   commit lo hace la usuaria.
 
 ## Convenciones
 
 - Python 3.12+ con `uv`; `asyncio` para toda E/S; tipado en firmas públicas.
-- Commits en inglés con Conventional Commits; el cuerpo indica la ruta y el documento.
-- Una rama por spec o FTD; nunca trabajar directo sobre `main`.
+- Commits de una línea en inglés con Conventional Commits (skill `git-commit-writer`).
+- Una rama por spec o FTD, que crea la usuaria; nunca trabajar directo sobre `main`.
