@@ -5,10 +5,9 @@
 Recomendador de películas con búsqueda semántica e híbrida y recomendaciones
 personalizadas que se actualizan con cada interacción del usuario.
 
-**Estado actual:** reingeniería. La aplicación original en Django (`streaming_service/`,
-`docker-compose.yml` de la raíz) queda congelada como referencia y **no se modifica**. El
-sistema nuevo vive en `services/` y la reemplazará por completo. Cuando eso ocurra, se
-retiran `streaming_service/` y el compose de la raíz.
+**Estado actual:** reingeniería desde cero. El sistema vive en `services/`. La aplicación
+original en Django está en `reference/` solo como referencia local: no se versiona ni se
+modifica (D-28).
 
 ## Arquitectura objetivo (`services/`)
 

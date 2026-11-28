@@ -48,3 +48,4 @@ Estados: **PENDIENTE** (nadie decidió) · **A RATIFICAR** (el agente la aplicó
 | D-25 | Al reprocesar un descartado, se salta si el usuario ya tiene un evento posterior sobre esa misma película | 2026-11-22 | Spec 002 |
 | D-26 | La hora de una vista es el momento en que se publica el evento, no una hora enviada por el cliente | 2026-11-22 | Ratificada. Spec 002 |
 | D-27 | Cada partición de eventos guarda como máximo ~1 millón; si se supera con el worker detenido, los más viejos se borran sin procesar | 2026-11-22 | Ratificada. Spec 002 · `STREAM_MAXLEN` en `events.py` |
+| D-28 | La app Django original sale del repositorio y queda como referencia local en `reference/`, que no se sube a GitHub | 2026-11-25 | `reference/` está en `.gitignore` · el README se reescribe para el sistema nuevo |

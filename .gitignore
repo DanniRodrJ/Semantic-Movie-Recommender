@@ -183,3 +183,5 @@ notes.txt
 celerybeat-schedule
 celerybeat.pid
 *.pid
+# Original Django app, kept locally as a reference only (D-28)
+reference/
