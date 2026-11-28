@@ -99,7 +99,7 @@ cuántos quedan (los mal formados no se pueden reprocesar).
 ### 3.6 Aviso por Telegram (texto en inglés, como el de la ingesta)
 
 ```
-Taste worker: 12 events dead-lettered in the last 15 min
+Taste worker: 12 events dead-lettered since the last alert
 most frequent reason: failed (9) · missing_reference (3)
 replay with: python -m recsys.worker --replay
 ```

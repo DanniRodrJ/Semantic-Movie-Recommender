@@ -690,3 +690,40 @@ def test_events_with_a_missing_user_or_movie_are_dead_lettered_at_once():
             assert await pending_count(env, stream) == 0
 
     run(body)
+
+
+def test_dead_letters_alert_once_and_a_failed_alert_never_stops_the_worker(caplog):
+    """Spec 002 · T11 · RF-27, RF-29, RNF-4: the real Telegram sender, with a network that
+    always fails, so the token-bearing URL is in every exception the sender sees."""
+    import functools
+
+    import httpx
+
+    from recsys.alerts import send_alert
+    from recsys.dead_letters import PENDING_KEY, DeadLetterAlerts
+
+    token = "123456789:AAH-fake-telegram-token"
+
+    def refuse(request):
+        raise httpx.ConnectError(f"cannot reach {request.url}", request=request)
+
+    async def body(env):
+        user = await env.new_user()
+        (a,) = await env.embedded_movies(1)
+        await publish(env.redis, user, 999_999_999, EventType.FAVORITE_ON, PARTITIONS)
+        await publish(env.redis, user, 999_999_998, EventType.FAVORITE_ON, PARTITIONS)
+        await publish(env.redis, user, a, EventType.FAVORITE_ON, PARTITIONS)
+        async with httpx.AsyncClient(transport=httpx.MockTransport(refuse)) as http:
+            alerts = DeadLetterAlerts(env.redis, functools.partial(send_alert, http, token, "42"))
+            worker = env.worker(alerts=alerts)
+            stream, entries = await env.read_batch(user)
+            assert await worker.handle_batch(stream, entries) is False
+
+        membership, _ = await env.expected_state(user)
+        assert membership.favorites == {a}
+        assert await pending_count(env, stream) == 0
+        assert await env.redis.hget(PENDING_KEY, "total") == b"2"  # kept for the next alert
+        assert "Telegram alert failed: ConnectError" in caplog.text
+        assert token not in caplog.text
+
+    run(body)

@@ -16,7 +16,7 @@ acotados que no necesitan spec van en `changes/` (FTD).
 | Spec | Módulo | Estado |
 |---|---|---|
 | 001 | Ingesta del catálogo y vectores de películas (`001-ingesta-catalogo`) | COMPLETADA (2026-11-22) · 24/24 tareas |
-| 002 | Worker de gustos (`002-worker-gustos`) | Spec y plan APROBADOS (2026-11-22) · tareas 10/20 |
+| 002 | Worker de gustos (`002-worker-gustos`) | Spec y plan APROBADOS (2026-11-22) · tareas 12/20 |
 | 003 | API de cuentas e interacciones | Pendiente |
 | 004 | Servicio de lectura: búsqueda y recomendaciones | Pendiente |
 

@@ -1,6 +1,6 @@
 # Tareas: Spec 002, worker de gustos
 
-Estado: EN CURSO · 10/20 · deriva de `spec.md` y `plan.md` de esta carpeta.
+Estado: EN CURSO · 12/20 · deriva de `spec.md` y `plan.md` de esta carpeta.
 
 Orden: esquema → reintentos → descartes → avisos → reproceso → reconstrucción y tests de
 lo ya implementado → servicio y medición → cierre. Dentro de cada tarea, el test va antes
@@ -132,7 +132,7 @@ Comandos: desde `services/recsys/`, `uv run pytest` y `uvx ruff check src tests`
 
 ## Bloque D: avisos
 
-- [ ] **T11: Avisos agrupados**
+- [x] **T11: Avisos agrupados**
   Contadores en `worker:dead:pending`, `SET NX PX` sobre `worker:dead:cooldown`, tarea que
   espera el vencimiento con `wait_for` y devolución de contadores si Telegram falla. Texto
   del plan §3.6. Reloj y envío inyectables.
@@ -142,9 +142,22 @@ Comandos: desde `services/recsys/`, `uv run pytest` y `uvx ruff check src tests`
   aviso; (c) con dos objetos de aviso compartiendo Redis se envía uno solo; (d) un envío
   fallido no corta el procesamiento, se registra sin el token y la cantidad pasa al
   siguiente aviso.
+  Evidencia (2026-11-22): `DeadLetterAlerts` y `format_dead_letter_alert` en
+  `src/recsys/dead_letters.py`; `tests/test_dead_letter_alerts.py` (6 tests, en rojo antes
+  del código) cubre (a), (b) con un intervalo de 0.3 s y la tarea de espera, (c) y (d), más
+  un envío que lanza una excepción. En `tests/test_worker.py`,
+  `test_dead_letters_alert_once_and_a_failed_alert_never_stops_the_worker` usa el
+  `send_alert` real con una red que siempre falla: el lote se procesa, la cantidad queda
+  para el siguiente aviso y el log no contiene el token.
+  Detalles de implementación: el worker suma los descartes de un lote y envía al terminar
+  ese lote, así una caída de Postgres que descarta muchos eventos juntos da un solo aviso
+  con todos. Sin token o chat de Telegram configurados, el worker no crea avisos y lo dice
+  una vez en el log. El texto dice «since the last alert» en vez de «in the last 15 min»
+  (plan §3.6 ajustado), porque el primer aviso sale enseguida y no cubre 15 minutos.
 
-- [ ] **T12: Verificación del bloque D**
+- [x] **T12: Verificación del bloque D**
   Hecho cuando: suite y ruff en verde.
+  Evidencia (2026-11-22): 131 passed; ruff sin errores.
 
 ## Bloque E: reproceso
 

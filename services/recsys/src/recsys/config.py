@@ -22,6 +22,7 @@ class Settings(BaseSettings):
     catalog_size: int = 500  # spec 001 · RF-1 (D-17)
     telegram_bot_token: str = ""  # spec 001 · RF-30; empty disables alerts
     telegram_chat_id: str = ""
+    alert_interval_seconds: int = 900  # spec 002 · RF-28 (D-23): one dead-letter alert at most
 
 
 def get_settings() -> Settings:

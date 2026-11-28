@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import functools
 import logging
 import signal
 import time
@@ -35,13 +36,21 @@ from collections import defaultdict
 from collections.abc import Callable
 
 import asyncpg
+import httpx
 import numpy as np
 from pgvector.asyncpg import register_vector
 from redis.asyncio import Redis
 from redis.exceptions import ResponseError
 
+from recsys.alerts import send_alert
 from recsys.config import get_settings
-from recsys.dead_letters import FAILED, MALFORMED, MISSING_REFERENCE, dead_letter_entry
+from recsys.dead_letters import (
+    FAILED,
+    MALFORMED,
+    MISSING_REFERENCE,
+    DeadLetterAlerts,
+    dead_letter_entry,
+)
 from recsys.events import (
     CONSUMER_GROUP,
     DEAD_LETTER_STREAM,
@@ -192,6 +201,7 @@ class TasteWorker:
         batch_size: int = 200,
         block_ms: int = 2000,
         clock: Callable[[], float] = time.monotonic,
+        alerts: DeadLetterAlerts | None = None,
     ) -> None:
         self._pool = pool
         self._redis = redis
@@ -201,6 +211,8 @@ class TasteWorker:
         self._batch = batch_size
         self._block_ms = block_ms
         self._clock = clock
+        self._alerts = alerts
+        self._dead_in_batch = False
         self._attempts = AttemptLog(redis)
         # stream -> user -> monotonic time when the user may be retried. In memory only:
         # after a restart every pending entry is retried first anyway (RF-8).
@@ -219,7 +231,10 @@ class TasteWorker:
 
     async def run(self, stop: asyncio.Event) -> None:
         await self.setup()
-        await asyncio.gather(*(self._consume(p, stop) for p in self._partitions))
+        tasks = [self._consume(p, stop) for p in self._partitions]
+        if self._alerts is not None:
+            tasks.append(self._alerts.run(stop))
+        await asyncio.gather(*tasks)
 
     async def _consume(self, partition: int, stop: asyncio.Event) -> None:
         stream = f"events:{partition}"
@@ -331,6 +346,9 @@ class TasteWorker:
 
         if to_ack:
             await self._redis.xack(stream, CONSUMER_GROUP, *to_ack)
+        if self._alerts is not None and self._dead_in_batch:
+            self._dead_in_batch = False
+            await self._alerts.flush()  # one alert for the whole batch (RF-27, RF-28)
         return failed
 
     async def _process_user(self, user_id: int, events: list[Event]) -> None:
@@ -392,6 +410,9 @@ class TasteWorker:
             fields, stream=stream, entry_id=entry_id, reason=reason, error=error, attempts=attempts
         )
         await self._redis.xadd(DEAD_LETTER_STREAM, entry)
+        if self._alerts is not None:
+            await self._alerts.record(reason)
+            self._dead_in_batch = True
 
 
 def event_fields(event: Event) -> dict:
@@ -439,6 +460,7 @@ async def main() -> None:
     settings = get_settings()
     pool = await asyncpg.create_pool(settings.database_url, init=register_vector, max_size=20)
     redis = Redis.from_url(settings.redis_url)
+    http = httpx.AsyncClient()
     try:
         if args.rebuild:
             async with pool.acquire() as conn:
@@ -448,8 +470,21 @@ async def main() -> None:
             return
 
         partitions = parse_partitions(args.partitions, settings.event_partitions)
+        alerts = None
+        if settings.telegram_bot_token and settings.telegram_chat_id:
+            send = functools.partial(
+                send_alert, http, settings.telegram_bot_token, settings.telegram_chat_id
+            )
+            alerts = DeadLetterAlerts(redis, send, settings.alert_interval_seconds)
+        else:
+            log.warning("Telegram is not configured; dead-letters will not be alerted")
         worker = TasteWorker(
-            pool, redis, settings.embedding_dim, partitions, settings.event_partitions
+            pool,
+            redis,
+            settings.embedding_dim,
+            partitions,
+            settings.event_partitions,
+            alerts=alerts,
         )
         stop = asyncio.Event()
         loop = asyncio.get_running_loop()
@@ -461,6 +496,7 @@ async def main() -> None:
         log.info("consuming partitions %s", partitions)
         await worker.run(stop)
     finally:
+        await http.aclose()
         await redis.aclose()
         await pool.close()
 
