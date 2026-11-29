@@ -10,11 +10,14 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from datetime import UTC, datetime
 
 from redis.asyncio import Redis
 
+from recsys.events import DEAD_LETTER_STREAM, STREAM_MAXLEN, id_key, stream_for
 from recsys.logs import redact
+from recsys.rocchio import EventType
 
 log = logging.getLogger("recsys.dead_letters")
 
@@ -147,3 +150,72 @@ class DeadLetterAlerts:
         finally:
             for waiter in waiters:
                 waiter.cancel()
+
+
+@dataclass
+class ReplaySummary:
+    republished: int = 0
+    superseded: int = 0
+    kept: int = 0  # malformed: cannot be replayed
+
+
+async def replay_dead_letters(
+    redis: Redis, pool, partitions: int, dry_run: bool = False, page_size: int = 200
+) -> ReplaySummary:
+    """Send dead-letters back to their partition, oldest first (RF-30 to RF-32).
+
+    An entry is skipped as superseded when the user already has a later event applied
+    on the same movie (D-25). The others are republished with a new id, so they count
+    as the most recent (D-26); republishing and removing from the dead-letters happen in
+    one Redis transaction, so a crash in between neither duplicates nor loses one. If a
+    replayed event fails again, the worker dead-letters it with its new reason.
+    """
+    summary = ReplaySummary()
+    start = "-"
+    while True:
+        page = await redis.xrange(DEAD_LETTER_STREAM, min=start, count=page_size)
+        if not page:
+            return summary
+        start = "(" + _text(page[-1][0])
+        entries = []
+        for dead_id, raw in page:
+            fields = {_text(k): _text(v) for k, v in raw.items()}
+            try:
+                event = int(fields["user_id"]), int(fields["movie_id"]), EventType(fields["type"])
+            except (KeyError, ValueError):
+                summary.kept += 1
+                continue
+            entries.append((dead_id, fields.get("source_id", "0-0"), *event))
+        if not entries:
+            continue
+
+        async with pool.acquire() as conn:
+            rows = await conn.fetch(
+                """
+                SELECT user_id, movie_id, last_event_id FROM user_movie_last_event
+                WHERE (user_id, movie_id) IN (SELECT * FROM unnest($1::bigint[], $2::bigint[]))
+                """,
+                [e[2] for e in entries],
+                [e[3] for e in entries],
+            )
+        last = {(r["user_id"], r["movie_id"]): r["last_event_id"] for r in rows}
+
+        for dead_id, source_id, user_id, movie_id, kind in entries:
+            later = last.get((user_id, movie_id))
+            if later is not None and id_key(later) > id_key(source_id):
+                summary.superseded += 1
+                log.info("dead-letter %s superseded by %s; dropped", source_id, later)
+                if not dry_run:
+                    await redis.xdel(DEAD_LETTER_STREAM, dead_id)
+                continue
+            summary.republished += 1
+            if not dry_run:
+                async with redis.pipeline(transaction=True) as pipe:
+                    pipe.xadd(
+                        stream_for(user_id, partitions),
+                        {"user_id": user_id, "movie_id": movie_id, "type": kind.value},
+                        maxlen=STREAM_MAXLEN,
+                        approximate=True,
+                    )
+                    pipe.xdel(DEAD_LETTER_STREAM, dead_id)
+                    await pipe.execute()

@@ -727,3 +727,121 @@ def test_dead_letters_alert_once_and_a_failed_alert_never_stops_the_worker(caplo
         assert token not in caplog.text
 
     run(body)
+
+
+async def dead_letter_ids(env) -> list[str]:
+    return [i.decode() for i, _ in await env.redis.xrange(DEAD_LETTER_STREAM)]
+
+
+async def drain_user(env, worker, user):
+    stream, entries = await env.read_batch(user)
+    if entries:
+        await worker.handle_batch(stream, entries)
+
+
+def test_replay_republishes_a_dead_letter_that_then_applies(monkeypatch):
+    """Spec 002 · T13 · RF-30."""
+    from recsys.dead_letters import replay_dead_letters
+
+    async def body(env):
+        user = await env.new_user()
+        (a,) = await env.embedded_movies(1)
+        bad = await publish(env.redis, user, a, EventType.FAVORITE_ON, PARTITIONS)
+        failing = fail_on(monkeypatch, {bad})
+        worker = env.worker()
+        await drain_user(env, worker, user)
+        stream = stream_for(user, PARTITIONS)
+        for _ in range(MAX_ATTEMPTS):  # the last pass is the loop's: nothing left to retry
+            await worker.drain_pending(stream)
+        assert len(await dead_letter_ids(env)) == 1
+
+        failing.clear()  # the cause was fixed
+        summary = await replay_dead_letters(env.redis, env.pool, PARTITIONS)
+        assert (summary.republished, summary.superseded, summary.kept) == (1, 0, 0)
+        assert await dead_letter_ids(env) == []
+        await drain_user(env, worker, user)
+        membership, _ = await env.expected_state(user)
+        assert membership.favorites == {a}
+
+    run(body)
+
+
+def test_replay_skips_an_event_superseded_by_a_later_one(monkeypatch):
+    """Spec 002 · T13 · RF-31, D-25."""
+    from recsys.dead_letters import replay_dead_letters
+
+    async def body(env):
+        user = await env.new_user()
+        (a,) = await env.embedded_movies(1)
+        bad = await publish(env.redis, user, a, EventType.FAVORITE_ON, PARTITIONS)
+        failing = fail_on(monkeypatch, {bad})
+        await publish(env.redis, user, a, EventType.DISLIKE_ON, PARTITIONS)
+        worker = env.worker()
+        await drain_user(env, worker, user)
+        stream = stream_for(user, PARTITIONS)
+        for _ in range(MAX_ATTEMPTS - 1):
+            await worker.drain_pending(stream)
+        await worker.drain_pending(stream)  # the dislike, once the favorite is set aside
+        failing.clear()
+
+        summary = await replay_dead_letters(env.redis, env.pool, PARTITIONS)
+        assert (summary.republished, summary.superseded, summary.kept) == (0, 1, 0)
+        assert await dead_letter_ids(env) == []
+        assert await env.redis.xlen(stream) == 2  # nothing republished
+        membership, _ = await env.expected_state(user)
+        assert (membership.favorites, membership.dislikes) == (set(), {a})
+
+    run(body)
+
+
+def test_replay_keeps_malformed_entries_and_dry_run_changes_nothing():
+    """Spec 002 · T13 · RF-30."""
+    from recsys.dead_letters import replay_dead_letters
+
+    async def body(env):
+        user = await env.new_user()
+        (a,) = await env.embedded_movies(1)
+        stream = stream_for(user, PARTITIONS)
+        await env.redis.xadd(stream, {"user_id": user, "type": "teleported"})
+        await drain_user(env, env.worker(), user)
+        await env.redis.xadd(
+            DEAD_LETTER_STREAM,
+            {"user_id": user, "movie_id": a, "type": "favorite_on", "source_stream": stream,
+             "source_id": "1-0", "reason": "failed", "error": "x", "attempts": "5",
+             "dead_at": "2026-11-22T00:00:00Z"},
+        )
+        before = await dead_letter_ids(env)
+        length = await env.redis.xlen(stream)
+
+        dry = await replay_dead_letters(env.redis, env.pool, PARTITIONS, dry_run=True)
+        assert (dry.republished, dry.superseded, dry.kept) == (1, 0, 1)
+        assert await dead_letter_ids(env) == before
+        assert await env.redis.xlen(stream) == length
+
+        done = await replay_dead_letters(env.redis, env.pool, PARTITIONS)
+        assert (done.republished, done.kept) == (1, 1)
+        assert len(await dead_letter_ids(env)) == 1  # the malformed one stays
+
+    run(body)
+
+
+def test_a_replayed_event_that_fails_again_is_dead_lettered_with_the_new_reason():
+    """Spec 002 · T13 · RF-32."""
+    from recsys.dead_letters import replay_dead_letters
+
+    async def body(env):
+        user = await env.new_user()
+        stream = stream_for(user, PARTITIONS)
+        await env.redis.xadd(
+            DEAD_LETTER_STREAM,
+            {"user_id": user, "movie_id": 999_999_999, "type": "favorite_on",
+             "source_stream": stream, "source_id": "1-0", "reason": "failed", "error": "x",
+             "attempts": "5", "dead_at": "2026-11-22T00:00:00Z"},
+        )
+        await replay_dead_letters(env.redis, env.pool, PARTITIONS)
+        await drain_user(env, env.worker(), user)
+
+        (entry,) = await dead_letters(env)
+        assert entry["reason"] == "missing_reference"
+
+    run(body)

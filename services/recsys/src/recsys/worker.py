@@ -50,6 +50,7 @@ from recsys.dead_letters import (
     MISSING_REFERENCE,
     DeadLetterAlerts,
     dead_letter_entry,
+    replay_dead_letters,
 )
 from recsys.events import (
     CONSUMER_GROUP,
@@ -454,6 +455,8 @@ async def main() -> None:
     parser = argparse.ArgumentParser(description="Apply interaction events to taste vectors")
     parser.add_argument("--partitions", help="e.g. 0-3 or 0,2,5 (default: all)")
     parser.add_argument("--rebuild", action="store_true", help="recompute every user and exit")
+    parser.add_argument("--replay", action="store_true", help="replay dead-letters and exit")
+    parser.add_argument("--dry-run", action="store_true", help="with --replay: only report")
     args = parser.parse_args()
 
     configure_logging()
@@ -467,6 +470,18 @@ async def main() -> None:
                 users = [r["id"] for r in await conn.fetch("SELECT id FROM users")]
             count = await rebuild_users(pool, redis, users, settings.embedding_dim)
             log.info("rebuilt %d users", count)
+            return
+        if args.replay:
+            summary = await replay_dead_letters(
+                redis, pool, settings.event_partitions, dry_run=args.dry_run
+            )
+            log.info(
+                "%sreplay: %d republished, %d superseded, %d kept (malformed)",
+                "dry-run " if args.dry_run else "",
+                summary.republished,
+                summary.superseded,
+                summary.kept,
+            )
             return
 
         partitions = parse_partitions(args.partitions, settings.event_partitions)

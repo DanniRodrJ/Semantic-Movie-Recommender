@@ -1,6 +1,6 @@
 # Tareas: Spec 002, worker de gustos
 
-Estado: EN CURSO · 12/20 · deriva de `spec.md` y `plan.md` de esta carpeta.
+Estado: EN CURSO · 14/20 · deriva de `spec.md` y `plan.md` de esta carpeta.
 
 Orden: esquema → reintentos → descartes → avisos → reproceso → reconstrucción y tests de
 lo ya implementado → servicio y medición → cierre. Dentro de cada tarea, el test va antes
@@ -161,7 +161,7 @@ Comandos: desde `services/recsys/`, `uv run pytest` y `uvx ruff check src tests`
 
 ## Bloque E: reproceso
 
-- [ ] **T13: Comando `--replay` y `--dry-run`**
+- [x] **T13: Comando `--replay` y `--dry-run`**
   Recorre `events:dead` por páginas; deja los mal formados; borra los superados
   (`user_movie_last_event` posterior a `source_id`) registrándolos en el log; republica y
   borra el resto en una transacción de Redis; imprime el resumen.
@@ -170,9 +170,20 @@ Comandos: desde `services/recsys/`, `uv run pytest` y `uvx ruff check src tests`
   descartados; (b) uno superado no se aplica y sale de descartados; (c) uno mal formado se
   queda; (d) uno que vuelve a fallar queda en descartados con el motivo nuevo; (e)
   `--dry-run` no cambia nada.
+  Evidencia (2026-11-29): `replay_dead_letters` en `src/recsys/dead_letters.py` y las
+  opciones `--replay` y `--dry-run` en `worker.py`. Cuatro tests en `tests/test_worker.py`:
+  (a) `test_replay_republishes_a_dead_letter_that_then_applies`, (b)
+  `test_replay_skips_an_event_superseded_by_a_later_one`, (c) y (e)
+  `test_replay_keeps_malformed_entries_and_dry_run_changes_nothing` y (d)
+  `test_a_replayed_event_that_fails_again_is_dead_lettered_with_the_new_reason`. Fallan
+  con la función desactivada (`ImportError`) y pasan con ella. El test (a) falló una vez
+  por un error del propio test: no daba la vuelta del bucle que, tras descartar el último
+  pendiente de un usuario, lo deja de apartar; se agregó esa vuelta.
 
-- [ ] **T14: Verificación del bloque E**
+- [x] **T14: Verificación del bloque E**
   Hecho cuando: suite y ruff en verde.
+  Evidencia (2026-11-29): 135 passed, ninguno saltado (con Postgres, Redis y Qdrant
+  levantados); ruff sin errores.
 
 ## Bloque F: reconstrucción
 
