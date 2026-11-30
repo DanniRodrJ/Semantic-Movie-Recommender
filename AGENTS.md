@@ -36,6 +36,10 @@ Desde `services/`:
 Desde `services/recsys/`:
 - Tests: `uv run pytest` (los del worker necesitan Postgres y Redis levantados; si no, se saltan)
 - Lint: `uvx ruff check src tests`
+- Mutación: `.\scripts\mutate.ps1 -Mutate src/recsys/retry.py -Tests tests/test_retry.py`
+  (mutmut en un contenedor desechable y en serie; muestra los mutantes que sobreviven.
+  Necesita el stack levantado. Un sobreviviente puede ser equivalente: no cambia lo que
+  hace el código)
 - Ingesta: `uv run python -m recsys.ingest --pages N` (**gasta cuota de Gemini: pedir permiso**)
 - Worker: `uv run python -m recsys.worker [--partitions 0-3]`
 - Recalcular gustos de todos: `uv run python -m recsys.worker --rebuild`
