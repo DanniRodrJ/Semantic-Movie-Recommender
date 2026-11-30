@@ -8,7 +8,8 @@
 # killed that were not.
 #
 # Called by scripts/mutate.ps1 with MUTATE and TESTS (space-separated paths, relative
-# to services/recsys) and the Postgres variables of services/.env.
+# to services/recsys), optionally ONLY (mutant name patterns), and the Postgres
+# variables of services/.env.
 set -eu
 : "${MUTATE:?MUTATE is required}" "${TESTS:?TESTS is required}"
 export DATABASE_URL="postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}"
@@ -33,7 +34,8 @@ EOF
 
 uv sync --frozen --quiet
 start=$(date +%s)
-uv run mutmut run --max-children 1 > /tmp/mutmut-run.log 2>&1 || {
+# shellcheck disable=SC2086  # ONLY holds mutant name patterns, split on purpose
+uv run mutmut run --max-children 1 ${ONLY:-} > /tmp/mutmut-run.log 2>&1 || {
     echo "mutmut run failed:"; tail -20 /tmp/mutmut-run.log; exit 1;
 }
 echo "mutation run took $(( $(date +%s) - start )) s"
