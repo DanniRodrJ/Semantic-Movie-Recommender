@@ -53,7 +53,9 @@ Desde `services/recsys/`:
    - SDD: skill `spec-generator` → aprobación de la spec → skill `sdd-plan` → aprobación
      del plan → `tasks.md`.
 3. **Implementar** con la skill `tdd-enforcer`: test primero, cada tarea verificada con su
-   evidencia antes de pasar a la siguiente.
+   evidencia antes de pasar a la siguiente. Cada bloque empieza con los casos del
+   subagente `casos-desde-spec` y cierra con el subagente `rompe-tests`, ambos en Sonnet
+   (`.claude/agents/`).
 4. **Registrar decisiones** que aparezcan en `decisions.md` como pendientes. Si bloquean,
    detenerse; si no, seguir con lo demás y presentarlas al cierre.
 5. **Cerrar**: suite y lint en verde, documento actualizado (qué funcionó, qué falló, qué
