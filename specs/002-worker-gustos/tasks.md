@@ -1,6 +1,6 @@
 # Tareas: Spec 002, worker de gustos
 
-Estado: EN CURSO · 14/20 · deriva de `spec.md` y `plan.md` de esta carpeta.
+Estado: EN CURSO · 15/20 · deriva de `spec.md` y `plan.md` de esta carpeta.
 
 Orden: esquema → reintentos → descartes → avisos → reproceso → reconstrucción y tests de
 lo ya implementado → servicio y medición → cierre. Dentro de cada tarea, el test va antes
@@ -187,13 +187,45 @@ Comandos: desde `services/recsys/`, `uv run pytest` y `uvx ruff check src tests`
 
 ## Bloque F: reconstrucción
 
-- [ ] **T15: Reconstrucción completa con límite**
+- [x] **T15: Reconstrucción completa con límite**
   `rebuild_users` con semáforo del tamaño del pool. Tests de lo ya implementado.
   RF: RF-17, RF-33, RF-34, RNF-3.
   Hecho cuando: tests en verde: (a) con las claves `taste:*` borradas, `--rebuild` las
   vuelve a publicar todas, iguales al recálculo; (b) un lote de eventos y una
   reconstrucción del mismo usuario lanzados a la vez dan el mismo vector que recalcular
-  desde cero (tolerancia 1e-9); (c) nunca hay más tareas simultáneas que el límite.
+  desde cero (tolerancia 1e-9); (c) nunca hay más tareas simultáneas que el límite;
+  (d) el vector de un usuario que ya no existe se borra de Redis, y el de un usuario creado
+  durante la reconstrucción no (D-29).
+  Evidencia (2026-11-29): `rebuild_users` con semáforo (`REBUILD_CONCURRENCY = 20`) y
+  `rebuild_all` (todos los usuarios, más el borrado de huérfanos, D-29), que usa
+  `--rebuild`. Primer bloque con las capas 2 y 3 del harness (subagentes en Sonnet; esta
+  sesión no tenía cargados los de `.claude/agents/`, así que se lanzaron como subagentes
+  genéricos con el texto de esas definiciones).
+  - Capa 2 (`casos-desde-spec`): 20 casos y 8 ambigüedades; una se decidió como D-29 y las
+    demás ya las resolvía la spec. Leyó la spec completa, no solo esos RF.
+  - Tests del bloque: (a) `test_rebuild_republishes_every_vector_from_postgres_and_retires_stale_ones`;
+    (b) `test_events_and_a_rebuild_of_the_same_user_never_interleave`; (c)
+    `test_rebuild_never_runs_more_users_at_once_than_its_limit`; (d)
+    `test_rebuild_removes_vectors_of_users_that_no_longer_exist`; RF-17:
+    `test_a_movie_that_gets_its_vector_recounts_everyone_who_marked_it`. (a), (c) y (d)
+    fallaron antes del código.
+  - Capa 3 (`rompe-tests`), 125 mutantes en 42 s: 103 detectados y 22 sobrevivientes. El
+    hallazgo grave: si la reconstrucción leía el estado sin el usuario, perdía las vistas
+    recientes y se saltaba el bloqueo, y ningún test lo notaba, porque el valor esperado
+    se calculaba releyendo la misma ventana. La usuaria eligió corregir 4 huecos, con tres
+    tests nuevos: `test_rebuild_keeps_recent_watches_and_waits_for_the_users_lock` (pesos
+    fijos y bloqueo retenido desde otra conexión),
+    `test_rebuild_leaves_keys_that_are_not_taste_vectors_alone` y
+    `test_a_movie_that_gets_its_vector_counts_with_its_weight_for_each_kind_of_mark`.
+    Repetida la mutación: 105 detectados y 20 sobrevivientes, todos equivalentes. El que
+    la capa 3 dio como débil (recorrer Redis sin el filtro `taste:*`) también lo es, porque
+    se borra la clave reconstruida `taste:<n>`, nunca la encontrada.
+  - Quedan sin test, por decisión de la usuaria, 8 casos menores de la capa 2: evento
+    duplicado o publicado durante una reconstrucción, otro usuario que no espera, 1e-9 en
+    RF-34, cero usuarios, ventana de 50 recalculada y el borde 50/51 con una vista repetida.
+  - Al probarla se corrigió `scripts/mutate.ps1`: con `powershell -File`, varias opciones
+    de `-Only` llegaban como un solo texto con comas.
+  Suite: 143 passed; ruff sin errores.
 
 ## Bloque G: servicio y medición
 

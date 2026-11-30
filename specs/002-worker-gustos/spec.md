@@ -113,7 +113,8 @@ se repitan o fallen, y no pierda interacciones.
 - RF-32: SI un evento reprocesado vuelve a fallar, ENTONCES EL SISTEMA lo dejará en
   descartados con el motivo nuevo.
 - RF-33: CUANDO la operadora lo ordene, EL SISTEMA reconstruirá el vector de gustos de
-  todos los usuarios desde Postgres, sin depender de lo que haya en Redis.
+  todos los usuarios desde Postgres, sin depender de lo que haya en Redis, y retirará los
+  vectores publicados de usuarios que ya no existen (D-29).
 - RF-34: MIENTRAS se reconstruyen los gustos, EL SISTEMA seguirá procesando eventos sin
   que una reconstrucción y un evento del mismo usuario se mezclen.
 

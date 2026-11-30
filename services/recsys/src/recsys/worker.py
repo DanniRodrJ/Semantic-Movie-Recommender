@@ -62,7 +62,7 @@ from recsys.events import (
 from recsys.logs import configure_logging
 from recsys.retry import AttemptLog, backoff_delay
 from recsys.rocchio import EventType, Membership, TasteState, recompute
-from recsys.taste_store import load_state, publish_centroid, save_state
+from recsys.taste_store import load_state, publish_centroid, redis_key, save_state
 
 log = logging.getLogger("recsys.worker")
 
@@ -166,17 +166,57 @@ async def rebuild_user(conn, user_id: int, dim: int) -> TasteState:
     return state
 
 
-async def rebuild_users(pool: asyncpg.Pool, redis: Redis, user_ids, dim: int) -> int:
-    """Used after movies gain an embedding, so users who already rated them count them."""
+REBUILD_CONCURRENCY = 20  # the worker's pool size: one connection per user at most
+
+
+async def rebuild_users(
+    pool: asyncpg.Pool, redis: Redis, user_ids, dim: int, concurrency: int = REBUILD_CONCURRENCY
+) -> int:
+    """Recompute and republish these users (RF-17, RF-33), at most ``concurrency`` at once.
+
+    Each user takes the same advisory lock as event processing, so a rebuild and an
+    event of the same user never interleave (RF-34).
+    """
+    limit = asyncio.Semaphore(concurrency)
 
     async def one(user_id: int) -> None:
-        async with pool.acquire() as conn, conn.transaction():
-            state = await rebuild_user(conn, user_id, dim)
-        await publish_centroid(redis, user_id, state)
+        async with limit:
+            async with pool.acquire() as conn, conn.transaction():
+                state = await rebuild_user(conn, user_id, dim)
+            await publish_centroid(redis, user_id, state)
 
     user_ids = list(user_ids)
     await asyncio.gather(*(one(u) for u in user_ids))
     return len(user_ids)
+
+
+async def rebuild_all(pool: asyncpg.Pool, redis: Redis, dim: int) -> int:
+    """Rebuild every user from Postgres and drop vectors of users that no longer exist.
+
+    RF-33, D-29. A vector is only dropped if its user is missing when checked at the end,
+    so a user who signs up while the rebuild runs keeps the vector the worker published.
+    """
+    async with pool.acquire() as conn:
+        users = [r["id"] for r in await conn.fetch("SELECT id FROM users")]
+    count = await rebuild_users(pool, redis, users, dim)
+
+    known = set(users)
+    candidates = []
+    async for key in redis.scan_iter(match=redis_key("*"), count=1000):
+        suffix = (key.decode() if isinstance(key, bytes) else key).rsplit(":", 1)[-1]
+        if suffix.isdigit() and int(suffix) not in known:
+            candidates.append(int(suffix))
+    if candidates:
+        async with pool.acquire() as conn:
+            alive = {
+                r["id"]
+                for r in await conn.fetch("SELECT id FROM users WHERE id = ANY($1)", candidates)
+            }
+        orphans = [redis_key(u) for u in candidates if u not in alive]
+        if orphans:
+            await redis.delete(*orphans)
+            log.info("rebuild removed %d vectors of users that no longer exist", len(orphans))
+    return count
 
 
 async def users_referencing(conn, movie_ids) -> list[int]:
@@ -466,9 +506,7 @@ async def main() -> None:
     http = httpx.AsyncClient()
     try:
         if args.rebuild:
-            async with pool.acquire() as conn:
-                users = [r["id"] for r in await conn.fetch("SELECT id FROM users")]
-            count = await rebuild_users(pool, redis, users, settings.embedding_dim)
+            count = await rebuild_all(pool, redis, settings.embedding_dim)
             log.info("rebuilt %d users", count)
             return
         if args.replay:

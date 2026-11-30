@@ -845,3 +845,204 @@ def test_a_replayed_event_that_fails_again_is_dead_lettered_with_the_new_reason(
         assert entry["reason"] == "missing_reference"
 
     run(body)
+
+
+async def favorite(env, worker, user, *movies):
+    for movie in movies:
+        await publish(env.redis, user, movie, EventType.FAVORITE_ON, PARTITIONS)
+    await drain_user(env, worker, user)
+
+
+def test_rebuild_republishes_every_vector_from_postgres_and_retires_stale_ones():
+    """Spec 002 · T15 · RF-33: Redis lost or wrong, Postgres is the source of truth."""
+
+    async def body(env):
+        a, b, c = await env.embedded_movies(3)
+        first, second, only_dislikes = [await env.new_user() for _ in range(3)]
+        worker = env.worker()
+        await favorite(env, worker, first, a, b)
+        await favorite(env, worker, second, c)
+        await publish(env.redis, only_dislikes, a, EventType.DISLIKE_ON, PARTITIONS)
+        await drain_user(env, worker, only_dislikes)
+
+        await env.redis.delete(redis_key(first))  # lost
+        await env.redis.set(redis_key(second), np.ones(DIM, dtype="<f4").tobytes())  # wrong
+        await env.redis.set(redis_key(only_dislikes), np.ones(DIM, dtype="<f4").tobytes())  # stale
+
+        await worker_module.rebuild_all(env.pool, env.redis, DIM)
+
+        for user in (first, second):
+            _, expected = await env.expected_state(user)
+            np.testing.assert_allclose(await env.stored_centroid(user), expected.centroid(), atol=1e-6)
+        assert await env.stored_centroid(only_dislikes) is None
+
+    run(body)
+
+
+def test_rebuild_removes_vectors_of_users_that_no_longer_exist(monkeypatch):
+    """Spec 002 · T15 · RF-33, D-29: but never one of a user created while it runs."""
+
+    async def body(env):
+        ghost = 999_999_999
+        await env.redis.set(redis_key(ghost), np.ones(DIM, dtype="<f4").tobytes())
+        born_during: list[int] = []
+        real = worker_module.rebuild_users
+
+        async def rebuild_then_sign_up(*args, **kwargs):
+            result = await real(*args, **kwargs)
+            user = await env.new_user()  # signs up after the user list was read
+            await env.redis.set(redis_key(user), np.ones(DIM, dtype="<f4").tobytes())
+            born_during.append(user)
+            return result
+
+        monkeypatch.setattr(worker_module, "rebuild_users", rebuild_then_sign_up)
+        await worker_module.rebuild_all(env.pool, env.redis, DIM)
+
+        assert await env.redis.exists(redis_key(ghost)) == 0
+        assert await env.redis.exists(redis_key(born_during[0])) == 1
+
+    run(body)
+
+
+def test_rebuild_never_runs_more_users_at_once_than_its_limit(monkeypatch):
+    """Spec 002 · T15 · constitution #3: explicit concurrency limit."""
+
+    async def body(env):
+        users = [await env.new_user() for _ in range(6)]
+        running = peak = 0
+        real = worker_module.rebuild_user
+
+        async def tracked(conn, user_id, dim):
+            nonlocal running, peak
+            running += 1
+            peak = max(peak, running)
+            try:
+                await asyncio.sleep(0.02)  # test only: keeps the calls overlapping
+                return await real(conn, user_id, dim)
+            finally:
+                running -= 1
+
+        monkeypatch.setattr(worker_module, "rebuild_user", tracked)
+        assert await rebuild_users(env.pool, env.redis, users, DIM, concurrency=2) == 6
+        assert peak == 2
+
+    run(body)
+
+
+def test_events_and_a_rebuild_of_the_same_user_never_interleave():
+    """Spec 002 · T15 · RF-34, RNF-3: in either order the result equals a recompute."""
+
+    async def body(env):
+        user = await env.new_user()
+        movies = await env.embedded_movies(5)
+        worker = env.worker()
+        kinds = [EventType.FAVORITE_ON, EventType.WATCHED, EventType.DISLIKE_ON,
+                 EventType.FAVORITE_OFF, EventType.WATCHED]
+        for movie, kind in zip(movies, kinds, strict=True):
+            await publish(env.redis, user, movie, kind, PARTITIONS)
+            stream, entries = await env.read_batch(user)
+            await asyncio.gather(
+                worker.handle_batch(stream, entries),
+                rebuild_users(env.pool, env.redis, [user], DIM),
+            )
+            state, _, _ = await current_state(env, user)
+            _, expected = await env.expected_state(user)
+            assert_matches(state, expected, await env.stored_centroid(user))
+
+    run(body)
+
+
+def test_a_movie_that_gets_its_vector_recounts_everyone_who_marked_it():
+    """Spec 002 · T15 · RF-17, D-06: favorite, dislike and recent watch all count."""
+
+    async def body(env):
+        late = await env.movie_without_vector()
+        (a,) = await env.embedded_movies(1)
+        fan, hater, viewer, stranger = [await env.new_user() for _ in range(4)]
+        worker = env.worker()
+        for user, kind in ((fan, EventType.FAVORITE_ON), (hater, EventType.DISLIKE_ON),
+                           (viewer, EventType.WATCHED), (stranger, EventType.FAVORITE_ON)):
+            await publish(env.redis, user, a, EventType.FAVORITE_ON, PARTITIONS)
+            if user != stranger:
+                await publish(env.redis, user, late, kind, PARTITIONS)
+            await drain_user(env, worker, user)
+
+        async with env.pool.acquire() as conn:
+            assert set(await users_referencing(conn, [late])) == {fan, hater, viewer}
+
+    run(body)
+
+
+def test_rebuild_keeps_recent_watches_and_waits_for_the_users_lock():
+    """Spec 002 · T15 · RF-33, RF-34 (capa 3, gap 1): fixed weights, not a re-read."""
+
+    async def body(env):
+        user = await env.new_user()
+        a, b = await env.embedded_movies(2)
+        await publish(env.redis, user, a, EventType.FAVORITE_ON, PARTITIONS)
+        await publish(env.redis, user, b, EventType.WATCHED, PARTITIONS)
+        await drain_user(env, env.worker(), user)
+
+        async with env.pool.acquire() as holder, holder.transaction():
+            await holder.execute("SELECT pg_advisory_xact_lock($1)", user)
+            rebuild = asyncio.create_task(rebuild_users(env.pool, env.redis, [user], DIM))
+            done, _ = await asyncio.wait({rebuild}, timeout=0.5)
+            assert not done  # held back by the user's lock
+        await asyncio.wait_for(rebuild, timeout=5)
+
+        state, window, _ = await current_state(env, user)
+        assert window == [b]
+        assert (state.pos_weight, state.neg_weight) == (2.5, 0.0)  # favorite +2.0, watch +0.5
+
+    run(body)
+
+
+def test_rebuild_leaves_keys_that_are_not_taste_vectors_alone():
+    """Spec 002 · T15 · RF-33, D-29 (capa 3, gaps 2 and 3)."""
+
+    async def body(env):
+        others = ["session:999999999", "other:42", redis_key("abc")]
+        for key in others:
+            await env.redis.set(key, b"keep")
+        await worker_module.rebuild_all(env.pool, env.redis, DIM)
+        for key in others:
+            assert await env.redis.get(key) == b"keep"
+
+    run(body)
+
+
+def test_a_movie_that_gets_its_vector_counts_with_its_weight_for_each_kind_of_mark():
+    """Spec 002 · T15 · RF-17, D-06 (capa 3, gap 4)."""
+
+    async def body(env):
+        late = await env.movie_without_vector()
+        (a,) = await env.embedded_movies(1)
+        viewer, hater, only_fan = [await env.new_user() for _ in range(3)]
+        worker = env.worker()
+        for user, events in (
+            (viewer, [(a, EventType.FAVORITE_ON), (late, EventType.WATCHED)]),
+            (hater, [(a, EventType.FAVORITE_ON), (late, EventType.DISLIKE_ON)]),
+            (only_fan, [(late, EventType.FAVORITE_ON)]),
+        ):
+            for movie, kind in events:
+                await publish(env.redis, user, movie, kind, PARTITIONS)
+            await drain_user(env, worker, user)
+        assert await env.stored_centroid(only_fan) is None  # nothing with a vector yet
+
+        async with env.pool.acquire() as conn:
+            await conn.execute(
+                "UPDATE movies SET embedding = (SELECT embedding FROM movies WHERE id = $1) WHERE id = $2",
+                a,
+                late,
+            )
+            users = await users_referencing(conn, [late])
+        await rebuild_users(env.pool, env.redis, users, DIM)
+
+        weights = {}
+        for user in (viewer, hater, only_fan):
+            state, _, _ = await current_state(env, user)
+            weights[user] = (state.pos_weight, state.neg_weight)
+        assert weights == {viewer: (2.5, 0.0), hater: (2.0, 0.5), only_fan: (2.0, 0.0)}
+        assert await env.stored_centroid(only_fan) is not None
+
+    run(body)
