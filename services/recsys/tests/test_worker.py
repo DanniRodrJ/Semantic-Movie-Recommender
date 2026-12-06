@@ -1046,3 +1046,22 @@ def test_a_movie_that_gets_its_vector_counts_with_its_weight_for_each_kind_of_ma
         assert await env.stored_centroid(only_fan) is not None
 
     run(body)
+
+
+def test_every_applied_event_records_its_latency():
+    """Spec 002 · T17 · RNF-1, D-31: only events applied with success are measured."""
+    from recsys.worker import LATENCY_KEY
+
+    async def body(env):
+        user = await env.new_user()
+        a, b = await env.embedded_movies(2)
+        await publish(env.redis, user, a, EventType.FAVORITE_ON, PARTITIONS)
+        await publish(env.redis, user, b, EventType.WATCHED, PARTITIONS)
+        await publish(env.redis, user, 999_999_999, EventType.FAVORITE_ON, PARTITIONS)  # dead-lettered
+        await drain_user(env, env.worker(), user)
+
+        latencies = [float(v) for v in await env.redis.lrange(LATENCY_KEY, 0, -1)]
+        assert len(latencies) == 2
+        assert all(-1000 < ms < 10_000 for ms in latencies)  # milliseconds, allowing clock skew
+
+    run(body)

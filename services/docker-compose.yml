@@ -57,6 +57,25 @@ services:
       qdrant:
         condition: service_started
 
+  # Taste worker (spec 002 · RF-7, D-22, D-30): starts with the stack and comes back after
+  # a crash; a manual `docker compose stop worker` leaves it stopped. On SIGTERM it
+  # finishes the batch in hand, acknowledges what it applied and exits.
+  worker:
+    build: ./recsys
+    image: movie-recommender/recsys:local
+    command: ["python", "-m", "recsys.worker"]
+    env_file: .env
+    environment:
+      DATABASE_URL: postgres://${POSTGRES_USER:-recsys}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in services/.env}@postgres:5432/${POSTGRES_DB:-recsys}
+      REDIS_URL: redis://redis:6379/0
+    restart: unless-stopped
+    stop_grace_period: 15s
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+
   redis:
     image: redis:7-alpine
     command: ["redis-server", "--appendonly", "yes"]

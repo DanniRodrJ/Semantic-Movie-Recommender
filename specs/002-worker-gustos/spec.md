@@ -48,7 +48,7 @@ se repitan o fallen, y no pierda interacciones.
 - RF-6: EL SISTEMA dará un evento por procesado solo después de que su efecto quede
   guardado en Postgres.
 - RF-7: EL SISTEMA correrá como un servicio que arranca con el resto del sistema y se
-  reinicia solo si se detiene.
+  reinicia solo si se cae; si la operadora lo detiene, queda detenido (D-30).
 - RF-8: CUANDO el servicio se reinicie, EL SISTEMA retomará los eventos que quedaron sin
   procesar antes de los nuevos.
 
@@ -121,7 +121,9 @@ se repitan o fallen, y no pierda interacciones.
 ## Requisitos no funcionales
 
 - RNF-1 (frescura): el 95 % de los eventos se refleja en el vector publicado en 2 segundos
-  o menos desde que se publica (p95 ≤ 2 s), medido con una prueba de carga (D-21).
+  o menos desde que se publica (p95 ≤ 2 s), medido con una prueba de carga (D-21): en
+  operación normal, sobre los eventos aplicados con éxito y hasta que el vector está en
+  Redis, con 200 eventos por segundo durante 60 s entre 1 000 usuarios de prueba (D-31).
 - RNF-2 (concurrencia): ningún reintento ni pausa usa una espera fija; los límites de
   conexiones y de eventos por lote son explícitos (constitución #3).
 - RNF-3 (consistencia): el vector que resulta de aplicar los eventos uno a uno es igual,

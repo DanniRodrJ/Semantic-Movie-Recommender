@@ -49,4 +49,6 @@ Estados: **PENDIENTE** (nadie decidió) · **A RATIFICAR** (el agente la aplicó
 | D-26 | La hora de una vista es el momento en que se publica el evento, no una hora enviada por el cliente | 2026-11-22 | Ratificada. Spec 002 |
 | D-27 | Cada partición de eventos guarda como máximo ~1 millón; si se supera con el worker detenido, los más viejos se borran sin procesar | 2026-11-22 | Ratificada. Spec 002 · `STREAM_MAXLEN` en `events.py` |
 | D-29 | La reconstrucción de gustos también borra de Redis los vectores de usuarios que ya no existen en Postgres | 2026-11-29 | Spec 002 · RF-33 |
+| D-30 | El worker se reinicia solo cuando se cae; si la operadora lo detiene a mano, queda detenido | 2026-12-06 | Spec 002 · RF-7 · `restart: unless-stopped` |
+| D-31 | La frescura (p95 ≤ 2 s) se mide en operación normal, sobre los eventos aplicados con éxito y hasta que el vector está en Redis, con 200 eventos/s durante 60 s entre 1 000 usuarios de prueba | 2026-12-06 | Spec 002 · RNF-1 · lo que tarda en ponerse al día tras un reinicio se anota aparte |
 | D-28 | La app Django original sale del repositorio y queda como referencia local en `reference/`, que no se sube a GitHub | 2026-11-25 | `reference/` está en `.gitignore` · el README se reescribe para el sistema nuevo |

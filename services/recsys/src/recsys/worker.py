@@ -67,6 +67,8 @@ from recsys.taste_store import load_state, publish_centroid, redis_key, save_sta
 log = logging.getLogger("recsys.worker")
 
 MAX_ATTEMPTS = 5
+LATENCY_KEY = "worker:latency_ms"
+LATENCY_SAMPLES = 100_000  # enough for a 60 s load test at 200 events/s, many times over
 
 
 def to_vector(embedding) -> np.ndarray:
@@ -362,10 +364,12 @@ class TasteWorker:
         )
 
         failed = False
+        applied_ms: list[int] = []  # publish time of each event applied with success
         for (user_id, events), result in zip(runnable.items(), results, strict=True):
             ids = [e.stream_id for e in events]
             if not isinstance(result, BaseException):
                 to_ack.extend(ids)
+                applied_ms.extend(id_key(i)[0] for i in ids)
                 if waiting.pop(user_id, None) is not None or retrying:
                     await self._attempts.clear(stream, ids)
                 self.processed += len(ids)
@@ -387,10 +391,24 @@ class TasteWorker:
 
         if to_ack:
             await self._redis.xack(stream, CONSUMER_GROUP, *to_ack)
+        if applied_ms:
+            await self._record_latency(applied_ms)
         if self._alerts is not None and self._dead_in_batch:
             self._dead_in_batch = False
             await self._alerts.flush()  # one alert for the whole batch (RF-27, RF-28)
         return failed
+
+    async def _record_latency(self, published_ms: list[int]) -> None:
+        """Milliseconds from publish to published vector, for the load test (RNF-1, D-31).
+
+        Recorded after the vectors were published, in a capped list: one round trip per
+        batch. Stream ids carry the publish time.
+        """
+        now_ms = time.time() * 1000
+        async with self._redis.pipeline(transaction=False) as pipe:
+            pipe.lpush(LATENCY_KEY, *(f"{now_ms - ms:.1f}" for ms in published_ms))
+            pipe.ltrim(LATENCY_KEY, 0, LATENCY_SAMPLES - 1)
+            await pipe.execute()
 
     async def _process_user(self, user_id: int, events: list[Event]) -> None:
         async with self._pool.acquire() as conn, conn.transaction():

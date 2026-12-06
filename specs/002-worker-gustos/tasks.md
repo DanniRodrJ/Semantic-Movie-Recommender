@@ -1,6 +1,6 @@
 # Tareas: Spec 002, worker de gustos
 
-Estado: EN CURSO · 15/20 · deriva de `spec.md` y `plan.md` de esta carpeta.
+Estado: EN CURSO · 17/20 · deriva de `spec.md` y `plan.md` de esta carpeta.
 
 Orden: esquema → reintentos → descartes → avisos → reproceso → reconstrucción y tests de
 lo ya implementado → servicio y medición → cierre. Dentro de cada tarea, el test va antes
@@ -229,21 +229,44 @@ Comandos: desde `services/recsys/`, `uv run pytest` y `uvx ruff check src tests`
 
 ## Bloque G: servicio y medición
 
-- [ ] **T16: Servicio `worker` en el compose**
+- [x] **T16: Servicio `worker` en el compose**
   Plan §5. Apagado limpio con `SIGTERM`.
   RF: RF-7.
   Hecho cuando: `docker compose up -d worker` lo deja corriendo; `docker compose kill -s
   SIGTERM worker` lo detiene sin errores en el log; tras `docker compose restart worker`
   vuelve a consumir.
+  Evidencia (2026-12-06): servicio `worker` en `services/docker-compose.yml`
+  (`restart: unless-stopped`, D-30). Capa 2: 15 casos y 6 ambigüedades; dos ya las
+  resolvían la spec y la constitución, y la usuaria decidió D-30 y D-31. Verificado contra
+  el compose con un usuario temporal `smoke-*`: procesa un evento real; con SIGTERM sale
+  con código 0 y sin errores; al detener Redis se cae con `ConnectionError`, Docker lo
+  reinicia y al volver Redis procesa dos eventos sin dejar pendientes; con
+  `docker compose stop` queda detenido. `docker kill` no sirve para simular una caída:
+  Docker lo cuenta como detención manual.
+  Incidente: el primer script de verificación borró el usuario temporal con un evento
+  todavía pendiente; el worker lo descartó (`missing_reference`) y envió un aviso real de
+  Telegram a la usuaria (12:23 UTC). Confirmó de paso que el log guarda la URL como
+  `/bot***`, sin el token (RNF-4). Esa entrada sigue en `events:dead` de desarrollo.
 
-- [ ] **T17: Latencia medida y prueba de carga**
+- [x] **T17: Latencia medida y prueba de carga**
   El worker guarda la latencia de cada evento aplicado en `worker:latency_ms`;
   `scripts/load_worker.py` crea usuarios `loadtest-*`, publica a ritmo fijado, muestra p50,
   p95 y p99 y borra sus usuarios.
   RF: RNF-1.
   Hecho cuando: un test comprueba que la latencia se registra; el script, contra el
-  servicio del compose, muestra p95 ≤ 2 s a 200 eventos por segundo durante 60 s, y al
-  terminar no queda ningún usuario `loadtest-*`.
+  servicio del compose, muestra p95 ≤ 2 s a 200 eventos por segundo durante 60 s entre
+  1 000 usuarios, con ráfagas del mismo usuario (D-31); una muestra de usuarios coincide
+  con el recálculo desde cero (RNF-3); y al terminar no queda ningún usuario `loadtest-*`.
+  Evidencia (2026-12-06): el worker guarda en `worker:latency_ms` la latencia de cada
+  evento aplicado con éxito (`test_every_applied_event_records_its_latency`, en rojo antes
+  del código). `scripts/load_worker.py` contra el servicio del compose: 12 000 eventos en
+  60.0 s entre 1 000 usuarios, 12 000 aplicados; latencia p50 70 ms · **p95 332 ms** · p99
+  510 ms · máx. 776 ms (RNF-1: OK); muestra RNF-3: 20 de 20 usuarios iguales al recálculo.
+  Limpieza: 0 usuarios `loadtest-*`, 0 vectores de prueba en Redis, sin descartados ni
+  avisos nuevos. Capa 3: mutación de `_record_latency`, 14 detectados y 4 sobrevivientes,
+  todos equivalentes (si el pipeline es transaccional o no, y el tope de la lista ±1 o 2,
+  que ningún requisito fija); no hizo falta el subagente. Suite: 144 passed; ruff sin
+  errores.
 
 ## Bloque H: cierre
 
