@@ -16,8 +16,8 @@ modifica (D-28).
 | Postgres + pgvector | Hecho | Fuente de verdad: catálogo, embeddings, interacciones, estado de gustos |
 | Qdrant | Hecho | Índice vectorial derivado para búsqueda semántica |
 | Redis | Hecho | Streams de eventos por usuario y copia caliente del vector de gustos |
-| `recsys` ingesta (Python) | Hecho, sin spec | TMDB → Gemini → Postgres → Qdrant, concurrente |
-| `recsys` worker (Python) | Hecho, sin spec | Eventos → Rocchio incremental → Redis |
+| `recsys` ingesta (Python) | Hecho · spec 001 | TMDB → Gemini → Postgres → Qdrant, concurrente |
+| `recsys` worker (Python) | Hecho · spec 002 | Eventos → Rocchio incremental → Redis |
 | API de cuentas e interacciones (FastAPI) | Pendiente | Auth con JWT, publica eventos |
 | Servicio de lectura (Go) | Pendiente | Búsqueda híbrida (RRF), recomendaciones, filas cacheadas |
 | Frontend | Pendiente (D-09) | — |
@@ -30,7 +30,8 @@ Desde `services/`:
 - Aplicar migraciones: `docker compose run --rm migrate` (revertir la última: `… migrate rollback`)
 - Corrida semanal: `docker compose up -d scheduler` (horario en `INGEST_SCHEDULE`, cron UTC;
   por defecto domingo 03:00; `INGEST_ARGS` opcional, por ejemplo `--size 20`)
-- Reconstruir el índice de búsqueda: `uv run python -m recsys.reindex` (desde `services/recsys/`)
+- Reconstruir el índice de búsqueda: `uv run python -m recsys.reindex` (desde `services/recsys/`;
+  no acepta opciones: hasta `--help` lo ejecuta)
 - Estado: `docker compose ps`
 
 Desde `services/recsys/`:
@@ -40,7 +41,7 @@ Desde `services/recsys/`:
   (mutmut en un contenedor desechable y en serie; muestra los mutantes que sobreviven.
   Necesita el stack levantado. Un sobreviviente puede ser equivalente: no cambia lo que
   hace el código)
-- Ingesta: `uv run python -m recsys.ingest --pages N` (**gasta cuota de Gemini: pedir permiso**)
+- Ingesta: `uv run python -m recsys.ingest --size N` (**gasta cuota de Gemini: pedir permiso**)
 - Worker: `uv run python -m recsys.worker [--partitions 0-3]`
 - Recalcular gustos de todos: `uv run python -m recsys.worker --rebuild`
 
