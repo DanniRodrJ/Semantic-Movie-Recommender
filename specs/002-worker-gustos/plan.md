@@ -99,10 +99,15 @@ cuántos quedan (los mal formados no se pueden reprocesar).
 ### 3.6 Aviso por Telegram (texto en inglés, como el de la ingesta)
 
 ```
-Taste worker: 12 events dead-lettered since the last alert
-most frequent reason: failed (9) · missing_reference (3)
-replay with: python -m recsys.worker --replay
+⚠️ Recomendador: 12 interacciones no se pudieron aplicar (12:45 UTC)
+Motivo: falló 5 veces, por ejemplo con la base caída (9) · película o usuario inexistente (3)
+Ejemplo: usuario 7, película 42
+Quedaron guardadas; no se perdió nada.
+Cuando corrijas la causa: docker compose exec worker python -m recsys.worker --replay
 ```
+
+En español por D-32 (excepción a D-01): es un mensaje para la operadora. Cambiado en T18,
+cuando la usuaria recibió los avisos en inglés y no se entendían.
 
 ## 4. Concurrencia y fallos (constitución #3)
 

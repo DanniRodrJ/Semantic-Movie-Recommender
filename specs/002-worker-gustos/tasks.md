@@ -1,6 +1,6 @@
 # Tareas: Spec 002, worker de gustos
 
-Estado: EN CURSO · 17/20 · deriva de `spec.md` y `plan.md` de esta carpeta.
+Estado: COMPLETADA · 20/20 · deriva de `spec.md` y `plan.md` de esta carpeta.
 
 Orden: esquema → reintentos → descartes → avisos → reproceso → reconstrucción y tests de
 lo ya implementado → servicio y medición → cierre. Dentro de cada tarea, el test va antes
@@ -270,19 +270,45 @@ Comandos: desde `services/recsys/`, `uv run pytest` y `uvx ruff check src tests`
 
 ## Bloque H: cierre
 
-- [ ] **T18: Verificación real de punta a punta**
+- [x] **T18: Verificación real de punta a punta**
   Con el servicio del compose y la base de desarrollo: eventos reales cambian `taste:*`; se
   fuerzan descartados (película inexistente) y llega un aviso de Telegram; un reproceso
   republica uno y salta uno superado.
   RF: criterios de finalización.
   Hecho cuando: las tres cosas quedan anotadas aquí con su evidencia y la usuaria confirma
   que recibió el aviso.
+  Evidencia (2026-12-06), con el servicio del compose y un usuario temporal `e2e-*` ya
+  borrado: un evento real publicó `taste:*`; dos descartados forzados (películas
+  inexistentes, en un mismo lote) se descartaron al primer intento y salió un aviso a las
+  12:45 UTC, que la usuaria recibió; el reproceso saltó un descartado superado y aplicó el
+  otro (favoritos de `2` a `2,3`); `--dry-run` no cambió nada.
+  Dos hallazgos, corregidos con TDD:
+  - `--replay` podía volver a tomar los descartados que el worker generaba mientras él
+    recorría la lista (dry-run 4, real 5). Ahora solo toma los que existían al empezar:
+    `test_replay_only_takes_the_dead_letters_that_existed_when_it_started`, en rojo con 3
+    en vez de 2. Repetido en el servicio: dry-run y real, 3 y 3.
+  - La usuaria recibió los avisos y no entendía qué decían. Se reescribieron en español
+    (D-32): qué pasó y a qué hora, motivo en palabras, un ejemplo de usuario y película,
+    que no se perdió nada y el comando para reprocesar. Tests de
+    `tests/test_dead_letter_alerts.py` actualizados y dos nuevos (singular, y ejemplo que
+    se conserva si falla el envío). El aviso de las 13:00 UTC, con los 7 descartados que
+    los reprocesos volvieron a generar (RF-28, RF-32), salió ya con el texto nuevo
+    (Telegram respondió 200 OK).
 
-- [ ] **T19: Revisión de secretos**
+- [x] **T19: Revisión de secretos**
   RF: RNF-4.
   Hecho cuando: `docker compose logs worker` y `XRANGE events:dead - +` no contienen el
   token de Telegram ni contraseñas (búsqueda sin imprimir los valores).
+  Evidencia (2026-12-06): búsqueda literal, sin imprimirlos, de los valores de
+  `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`, `POSTGRES_PASSWORD`, `GEMINI_API_KEY` y
+  `TMDB_API_KEY` en el log del worker (con la petición real del aviso de las 13:00) y en
+  las 57 líneas de `events:dead`: 0 coincidencias en todos. 0 URLs con contraseña visible;
+  la URL de Telegram aparece como `/bot***/`. Nota: recrear el contenedor borra su log, así
+  que la búsqueda se hizo después del último aviso.
 
-- [ ] **T20: Trazabilidad y estado**
+- [x] **T20: Trazabilidad y estado**
   Hecho cuando: el apéndice de `spec.md` lista cada RF y RNF con su test o verificación
   real, y `spec.md`, este archivo y `specs/README.md` dicen COMPLETADA.
+  Evidencia (2026-12-06): apéndice con los 34 RF y 4 RNF; los tests citados existen todos.
+  RF-7 queda con verificación real, sin test automático. Suite: 146 passed; ruff sin
+  errores.

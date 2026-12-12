@@ -1,6 +1,6 @@
 # Spec 002: Worker de gustos
 
-Estado: APROBADA (2026-11-22) · spec-anchored (derivada del código existente en `services/recsys`)
+Estado: COMPLETADA (2026-12-06) · aprobada el 2026-11-22 · spec-anchored (derivada del código existente en `services/recsys`)
 
 ## Contexto y objetivo
 
@@ -185,6 +185,9 @@ Comportamientos que el código ya tiene y que nadie decidió (→ `decisions.md`
 
 ## Estado de implementación al redactar
 
+Tabla histórica: describe el código cuando se redactó la spec. El estado al cerrar está
+en el apéndice.
+
 | RF | Estado |
 |---|---|
 | RF-1 a RF-6, RF-9 a RF-16, RF-18, RF-19, RF-21, RF-24, RNF-3 | Implementado con test |
@@ -199,4 +202,54 @@ Comportamientos que el código ya tiene y que nadie decidió (→ `decisions.md`
 
 ## Apéndice: trazabilidad RF → prueba
 
-Se completa al cerrar.
+Estado al cerrar (2026-12-06): suite completa en verde (146 tests) y ruff sin errores. Tests en
+`services/recsys/tests/`. Primera spec con el harness de tres capas: casos desde la spec
+(capa 2) al empezar los bloques F y G, y mutación con mutmut (capas 1 y 3) al cerrarlos.
+
+| Requisito | Test | Verificación real |
+|---|---|---|
+| RF-1 | `test_worker.py`: `test_events_update_tables_state_and_redis`, `test_worker_loop_consumes_published_events` | T16, T17: 12 000 eventos aplicados por el servicio |
+| RF-2 | `test_worker.py`: `test_order_within_a_user_is_kept`, `test_later_events_of_a_failing_user_wait_behind_it_and_keep_their_order` | — |
+| RF-3 | `test_worker.py`: `test_many_users_in_one_batch_are_processed_concurrently_and_correctly` | — |
+| RF-4 | `test_worker.py`: `test_redelivered_events_are_not_counted_twice` | — |
+| RF-5 | `test_worker.py`: `test_events_update_tables_state_and_redis`, `test_the_last_event_per_movie_is_recorded_with_the_interaction`, `test_a_failed_transaction_records_no_last_event` | — |
+| RF-6 | `test_worker.py`: `test_a_failing_event_is_retried_then_dead_lettered_and_later_events_still_apply`, `test_a_failing_user_does_not_hold_back_others_in_its_partition` | — |
+| RF-7 | Sin test automático | T16: arranca con el compose, vuelve solo tras una caída real (Redis detenido), se apaga limpio con SIGTERM y queda detenido con `docker compose stop` (D-30) |
+| RF-8 | `test_worker.py`: `test_pending_events_are_applied_before_new_ones_after_a_restart` | T16: tras la caída procesó sin dejar pendientes |
+| RF-9, RF-10 | `test_rocchio.py`: `test_favorite_and_dislike_are_mutually_exclusive` | — |
+| RF-11 | `test_rocchio.py`: `test_favorites_and_recent_watches_use_original_weights`, `test_dislikes_apply_once_an_anchor_exists` | — |
+| RF-12 | `test_rocchio.py`: `test_favorites_and_recent_watches_use_original_weights` | — |
+| RF-13 | `test_rocchio.py`: `test_window_evicts_the_oldest_distinct_movie` | — |
+| RF-14 | `test_rocchio.py`: `test_repeated_watches_count_once` | — |
+| RF-15 | `test_rocchio.py`: `test_dislikes_are_ignored_without_positive_anchors` | — |
+| RF-16 | `test_rocchio.py`: `test_movies_without_embedding_do_not_count` | — |
+| RF-17 | `test_worker.py`: `test_rebuild_counts_a_movie_that_got_its_vector_later`, `test_a_movie_that_gets_its_vector_recounts_everyone_who_marked_it`, `test_a_movie_that_gets_its_vector_counts_with_its_weight_for_each_kind_of_mark` | — |
+| RF-18 | `test_worker.py`: `test_events_update_tables_state_and_redis` | T18: `taste:*` publicado por el servicio |
+| RF-19 | `test_worker.py`: `test_removing_the_last_favorite_clears_the_redis_vector` | T16: vector retirado tras quitar el favorito |
+| RF-20 | `test_retry.py`: `test_the_delay_doubles_with_each_attempt`, `test_the_delay_has_a_ceiling`, `test_the_delay_varies_between_half_and_the_full_step`; `test_worker.py`: `test_later_events_of_a_failing_user_wait_behind_it_and_keep_their_order` | — |
+| RF-21 | `test_worker.py`: `test_a_failing_user_does_not_hold_back_others_in_its_partition`, `test_the_running_loop_keeps_serving_other_users_while_one_waits` | — |
+| RF-22 | `test_worker.py`: `test_a_failing_event_is_retried_then_dead_lettered_and_later_events_still_apply`, `test_a_user_with_nothing_left_pending_stops_waiting` | — |
+| RF-23 | `test_retry.py`: `test_attempts_are_counted_in_redis_and_survive_a_new_log`; `test_worker.py`: `test_attempts_keep_counting_after_the_worker_restarts` | — |
+| RF-24 | `test_worker.py`: `test_malformed_entries_go_to_the_dead_letter_stream`, `test_every_dead_letter_records_reason_attempts_and_time` | — |
+| RF-25 | `test_worker.py`: `test_events_with_a_missing_user_or_movie_are_dead_lettered_at_once` | T18: dos películas inexistentes descartadas al primer intento |
+| RF-26 | `test_dead_letters.py`: `test_the_entry_keeps_the_event_and_adds_reason_time_and_attempts`; `test_worker.py`: `test_every_dead_letter_records_reason_attempts_and_time` | — |
+| RF-27 | `test_dead_letter_alerts.py`: `test_the_alert_text_has_the_total_and_the_most_frequent_reason`, `test_dead_letters_of_one_batch_produce_one_alert`; `test_worker.py`: `test_dead_letters_alert_once_and_a_failed_alert_never_stops_the_worker` | T18: aviso real recibido por la usuaria (12:45 UTC, 2 descartados) |
+| RF-28 | `test_dead_letter_alerts.py`: `test_dead_letters_during_the_interval_arrive_in_the_next_alert`, `test_two_workers_sharing_redis_send_a_single_alert` | T18: los descartados del intervalo salieron juntos en el aviso de las 13:00 UTC (7 eventos) |
+| RF-29 | `test_dead_letter_alerts.py`: `test_an_alert_that_cannot_be_sent_keeps_its_count_for_the_next_one`, `test_a_send_that_raises_does_not_escape`; `test_worker.py`: `test_dead_letters_alert_once_and_a_failed_alert_never_stops_the_worker` | — |
+| RF-30 | `test_worker.py`: `test_replay_republishes_a_dead_letter_that_then_applies`, `test_replay_keeps_malformed_entries_and_dry_run_changes_nothing`, `test_replay_only_takes_the_dead_letters_that_existed_when_it_started` | T18: `--replay` y `--dry-run` en el servicio; el republicado se aplicó |
+| RF-31 | `test_worker.py`: `test_replay_skips_an_event_superseded_by_a_later_one`, `test_the_last_event_per_movie_is_recorded_with_the_interaction`; `test_migrations.py`: `test_last_event_per_movie_table_is_keyed_by_user_and_movie` | T18: un descartado superado se saltó |
+| RF-32 | `test_worker.py`: `test_a_replayed_event_that_fails_again_is_dead_lettered_with_the_new_reason` | T18: los republicados sin referencia volvieron a descartados |
+| RF-33 | `test_worker.py`: `test_rebuild_republishes_every_vector_from_postgres_and_retires_stale_ones`, `test_rebuild_removes_vectors_of_users_that_no_longer_exist`, `test_rebuild_leaves_keys_that_are_not_taste_vectors_alone`, `test_rebuild_keeps_recent_watches_and_waits_for_the_users_lock` | — |
+| RF-34 | `test_worker.py`: `test_events_and_a_rebuild_of_the_same_user_never_interleave`, `test_rebuild_keeps_recent_watches_and_waits_for_the_users_lock` | — |
+| RNF-1 | `test_worker.py`: `test_every_applied_event_records_its_latency` | T17: p95 332 ms con 200 eventos/s durante 60 s entre 1 000 usuarios (D-31) |
+| RNF-2 | `test_retry.py`: tests de la espera; `test_worker.py`: `test_rebuild_never_runs_more_users_at_once_than_its_limit` | `grep asyncio.sleep` sin resultados en `worker.py`, `retry.py` y `dead_letters.py` |
+| RNF-3 | `test_rocchio.py`: `test_incremental_matches_full_recompute`; `test_worker.py`: `test_events_and_a_rebuild_of_the_same_user_never_interleave` | T17: 20 de 20 usuarios iguales al recálculo |
+| RNF-4 | `test_dead_letters.py`: `test_the_error_is_cut_and_never_carries_secrets`; `test_worker.py`: `test_dead_letters_alert_once_and_a_failed_alert_never_stops_the_worker` | T19: ningún secreto de `.env` en el log del worker ni en `events:dead`; la URL de Telegram aparece como `/bot***` |
+
+RF-7 no tiene test automático: el servicio se verificó en ejecución real (T16). Es una
+excepción al criterio «todos los RF con al menos un test», como RF-6 y RF-7 en la spec 001.
+
+Quedaron sin test, por decisión de la usuaria (T15), ocho casos menores de la capa 2:
+evento duplicado o publicado durante una reconstrucción, otro usuario que no espera a la
+reconstrucción, 1e-9 en RF-34, cero usuarios, la ventana de 50 recalculada en la
+reconstrucción y el borde 50/51 con una vista repetida.
