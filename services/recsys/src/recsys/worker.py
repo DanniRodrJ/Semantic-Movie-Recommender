@@ -470,8 +470,16 @@ class TasteWorker:
         )
         await self._redis.xadd(DEAD_LETTER_STREAM, entry)
         if self._alerts is not None:
-            await self._alerts.record(reason)
+            user, movie = entry.get("user_id"), entry.get("movie_id")
+            example = None
+            if user is not None and movie is not None:
+                example = f"usuario {_text(user)}, película {_text(movie)}"
+            await self._alerts.record(reason, example)
             self._dead_in_batch = True
+
+
+def _text(value) -> str:
+    return value.decode() if isinstance(value, bytes) else str(value)
 
 
 def event_fields(event: Event) -> dict:

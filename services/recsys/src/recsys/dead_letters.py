@@ -61,16 +61,40 @@ def dead_letter_entry(
     return entry
 
 
-def format_dead_letter_alert(counts: dict[str, int]) -> str:
+# The alert is a message for the operator, so it is in Spanish (D-32, an exception to D-01).
+REASON_TEXT = {
+    MALFORMED: "evento mal formado",
+    MISSING_REFERENCE: "película o usuario inexistente",
+    FAILED: "falló 5 veces, por ejemplo con la base caída",  # worker.MAX_ATTEMPTS
+}
+EXAMPLE_FIELD = "example"
+
+
+def format_dead_letter_alert(
+    counts: dict[str, int], example: str | None = None, now: datetime | None = None
+) -> str:
+    now = now or datetime.now(UTC)
+    total = counts["total"]
     reasons = sorted(
         ((reason, n) for reason, n in counts.items() if reason != "total"),
         key=lambda item: (-item[1], item[0]),
     )
-    return (
-        f"Taste worker: {counts['total']} events dead-lettered since the last alert\n"
-        f"most frequent reason: {' · '.join(f'{r} ({n})' for r, n in reasons)}\n"
-        "replay with: python -m recsys.worker --replay"
+    what = (
+        "1 interacción no se pudo aplicar"
+        if total == 1
+        else f"{total} interacciones no se pudieron aplicar"
     )
+    lines = [
+        f"⚠️ Recomendador: {what} ({now.astimezone(UTC):%H:%M} UTC)",
+        "Motivo: " + " · ".join(f"{REASON_TEXT.get(r, r)} ({n})" for r, n in reasons),
+    ]
+    if example:
+        lines.append(f"Ejemplo: {example}")
+    lines += [
+        "Quedaron guardadas; no se perdió nada.",
+        "Cuando corrijas la causa: docker compose exec worker python -m recsys.worker --replay",
+    ]
+    return "\n".join(lines)
 
 
 class DeadLetterAlerts:
@@ -93,10 +117,13 @@ class DeadLetterAlerts:
         self._interval_ms = max(1, int(interval_seconds * 1000))
         self._wake = asyncio.Event()
 
-    async def record(self, reason: str) -> None:
+    async def record(self, reason: str, example: str | None = None) -> None:
+        """Count one dead-letter; ``example`` (user and movie) shows in the next alert."""
         async with self._redis.pipeline(transaction=True) as pipe:
             pipe.hincrby(PENDING_KEY, "total", 1)
             pipe.hincrby(PENDING_KEY, reason, 1)
+            if example:
+                pipe.hset(PENDING_KEY, EXAMPLE_FIELD, example)
             await pipe.execute()
         self._wake.set()
 
@@ -110,11 +137,13 @@ class DeadLetterAlerts:
             pipe.hgetall(PENDING_KEY)
             pipe.delete(PENDING_KEY)
             raw, _ = await pipe.execute()
-        counts = {_text(k): int(v) for k, v in raw.items()}
+        fields = {_text(k): _text(v) for k, v in raw.items()}
+        example = fields.pop(EXAMPLE_FIELD, None)
+        counts = {k: int(v) for k, v in fields.items()}
         if not counts.get("total"):
             return False  # another process took them between the two calls
         try:
-            sent = await self._send(format_dead_letter_alert(counts))
+            sent = await self._send(format_dead_letter_alert(counts, example))
         except Exception as exc:  # noqa: BLE001 - an alert never stops the worker
             log.error("dead-letter alert failed: %s", type(exc).__name__)
             sent = False
@@ -123,6 +152,8 @@ class DeadLetterAlerts:
             async with self._redis.pipeline(transaction=True) as pipe:
                 for key, n in counts.items():
                     pipe.hincrby(PENDING_KEY, key, n)
+                if example:  # a newer example, if one arrived meanwhile, wins
+                    pipe.hsetnx(PENDING_KEY, EXAMPLE_FIELD, example)
                 await pipe.execute()
         return sent
 
@@ -171,9 +202,15 @@ async def replay_dead_letters(
     replayed event fails again, the worker dead-letters it with its new reason.
     """
     summary = ReplaySummary()
+    # Only the entries that exist now: the worker dead-letters some republished events
+    # again while this runs, and those belong to the next replay, not to this one.
+    newest = await redis.xrevrange(DEAD_LETTER_STREAM, count=1)
+    if not newest:
+        return summary
+    end = _text(newest[0][0])
     start = "-"
     while True:
-        page = await redis.xrange(DEAD_LETTER_STREAM, min=start, count=page_size)
+        page = await redis.xrange(DEAD_LETTER_STREAM, min=start, max=end, count=page_size)
         if not page:
             return summary
         start = "(" + _text(page[-1][0])
@@ -204,7 +241,12 @@ async def replay_dead_letters(
             later = last.get((user_id, movie_id))
             if later is not None and id_key(later) > id_key(source_id):
                 summary.superseded += 1
-                log.info("dead-letter %s superseded by %s; dropped", source_id, later)
+                log.info(
+                    "dead-letter %s superseded by %s%s",
+                    source_id,
+                    later,
+                    "" if dry_run else "; dropped",
+                )
                 if not dry_run:
                     await redis.xdel(DEAD_LETTER_STREAM, dead_id)
                 continue

@@ -5,6 +5,7 @@ tests never wait long, and sending is a fake that records texts: Telegram is nev
 """
 
 import asyncio
+from datetime import UTC, datetime
 
 import pytest
 from redis.asyncio import Redis
@@ -13,6 +14,7 @@ from recsys.config import get_settings
 from recsys.dead_letters import (
     COOLDOWN_KEY,
     FAILED,
+    MALFORMED,
     MISSING_REFERENCE,
     PENDING_KEY,
     DeadLetterAlerts,
@@ -52,13 +54,33 @@ def with_redis(test):
     asyncio.run(wrapper())
 
 
-def test_the_alert_text_has_the_total_and_the_most_frequent_reason():
-    text = format_dead_letter_alert({"total": 12, FAILED: 9, MISSING_REFERENCE: 3})
+NOW = datetime(2026, 12, 6, 12, 45, tzinfo=UTC)
+
+
+def test_the_alert_explains_itself_in_spanish():
+    """D-32: what happened, an example, that nothing was lost and how to replay."""
+    text = format_dead_letter_alert(
+        {"total": 12, FAILED: 9, MISSING_REFERENCE: 3}, "usuario 7, película 42", NOW
+    )
     assert text.splitlines() == [
-        "Taste worker: 12 events dead-lettered since the last alert",
-        "most frequent reason: failed (9) · missing_reference (3)",
-        "replay with: python -m recsys.worker --replay",
+        "⚠️ Recomendador: 12 interacciones no se pudieron aplicar (12:45 UTC)",
+        (
+            "Motivo: falló 5 veces, por ejemplo con la base caída (9) · "
+            "película o usuario inexistente (3)"
+        ),
+        "Ejemplo: usuario 7, película 42",
+        "Quedaron guardadas; no se perdió nada.",
+        "Cuando corrijas la causa: docker compose exec worker python -m recsys.worker --replay",
     ]
+
+
+def test_one_interaction_reads_in_singular_and_needs_no_example():
+    text = format_dead_letter_alert({"total": 1, MALFORMED: 1}, None, NOW)
+    assert text.splitlines()[:2] == [
+        "⚠️ Recomendador: 1 interacción no se pudo aplicar (12:45 UTC)",
+        "Motivo: evento mal formado (1)",
+    ]
+    assert "Ejemplo" not in text
 
 
 def test_dead_letters_of_one_batch_produce_one_alert():
@@ -66,13 +88,14 @@ def test_dead_letters_of_one_batch_produce_one_alert():
         outbox = Outbox()
         alerts = DeadLetterAlerts(redis, outbox, interval_seconds=60)
         for reason in (FAILED, FAILED, MISSING_REFERENCE):
-            await alerts.record(reason)
+            await alerts.record(reason, "usuario 7, película 42")
         await alerts.flush()
         await alerts.flush()  # nothing new: nothing sent
 
         assert len(outbox.texts) == 1
-        assert outbox.texts[0].startswith("Taste worker: 3 events")
-        assert "most frequent reason: failed (2)" in outbox.texts[0]
+        assert outbox.texts[0].startswith("⚠️ Recomendador: 3 interacciones")
+        assert "Motivo: falló 5 veces, por ejemplo con la base caída (2)" in outbox.texts[0]
+        assert "Ejemplo: usuario 7, película 42" in outbox.texts[0]
 
     with_redis(body)
 
@@ -100,8 +123,8 @@ def test_dead_letters_during_the_interval_arrive_in_the_next_alert():
             await asyncio.wait_for(task, timeout=2)
 
         assert len(outbox.texts) == 2
-        assert outbox.texts[1].startswith("Taste worker: 2 events")
-        assert "missing_reference (2)" in outbox.texts[1]
+        assert outbox.texts[1].startswith("⚠️ Recomendador: 2 interacciones")
+        assert "película o usuario inexistente (2)" in outbox.texts[1]
 
     with_redis(body)
 
@@ -126,9 +149,10 @@ def test_an_alert_that_cannot_be_sent_keeps_its_count_for_the_next_one():
     async def body(redis):
         outbox = Outbox(works=False)
         alerts = DeadLetterAlerts(redis, outbox, interval_seconds=60)
-        await alerts.record(FAILED)
+        await alerts.record(FAILED, "usuario 7, película 42")
         assert await alerts.flush() is False
         assert await redis.hget(PENDING_KEY, "total") == b"1"
+        assert await redis.hget(PENDING_KEY, "example") == "usuario 7, película 42".encode()
         assert await redis.exists(COOLDOWN_KEY) == 1
 
     with_redis(body)

@@ -1065,3 +1065,38 @@ def test_every_applied_event_records_its_latency():
         assert all(-1000 < ms < 10_000 for ms in latencies)  # milliseconds, allowing clock skew
 
     run(body)
+
+
+def test_replay_only_takes_the_dead_letters_that_existed_when_it_started():
+    """Spec 002 · T18 · RF-30, RF-32: entries dead-lettered again while a replay runs
+    belong to the next replay; otherwise a replay could chase its own tail."""
+    from recsys.dead_letters import replay_dead_letters
+
+    async def body(env):
+        user = await env.new_user()
+        a, b = await env.embedded_movies(2)
+        for movie in (a, b):
+            await env.redis.xadd(
+                DEAD_LETTER_STREAM,
+                {"user_id": user, "movie_id": movie, "type": "favorite_on", "source_stream": "x",
+                 "source_id": "1-0", "reason": "failed", "error": "x", "attempts": "5",
+                 "dead_at": "2026-12-06T00:00:00Z"},
+            )
+        real_xrange = env.redis.xrange
+        calls = 0
+
+        async def xrange_while_worker_dead_letters(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 2:  # between pages, the worker dead-letters a republished event again
+                await env.redis.xadd(DEAD_LETTER_STREAM, {"user_id": user, "movie_id": a,
+                                                          "type": "favorite_on", "reason": "failed"})
+            return await real_xrange(*args, **kwargs)
+
+        env.redis.xrange = xrange_while_worker_dead_letters
+        summary = await replay_dead_letters(env.redis, env.pool, PARTITIONS, page_size=1)
+
+        assert summary.republished == 2
+        assert len(await dead_letter_ids(env)) == 1  # the new one waits for the next replay
+
+    run(body)
